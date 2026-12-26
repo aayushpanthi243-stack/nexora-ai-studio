@@ -212,3 +212,28 @@ def test_frontend_nav_guard_and_visible_enhance_errors():
     assert "navSeq" in html and "seq!==navSeq" in html  # stale renders dropped
     assert "Enhance failed: " in html and "id=\"enhancebtn\"" in html
     assert "pendingEnhanced" in html  # result survives navigating away mid-enhance
+
+def test_dashboard_batched_queries(monkeypatch):
+    # Regression: dashboard was 27 cred_for() queries + 6 more, each on a
+    # fresh Postgres connection (>30s Overview). Now <=4 queries total.
+    monkeypatch.setattr(adapters, "test_connection",
+                        lambda pid, key: {"ok": True, "status": "CONNECTED", "detail": "mocked"})
+    client.post("/api/v1/providers/connect", headers=H,
+                json={"provider_id": "groq", "api_key": "fake-test-key-value"})
+    calls = {"n": 0}
+    real_rows = core.rows  # one() delegates to rows(): count SQL statements
+    monkeypatch.setattr(core, "rows", lambda *a, **k: (calls.__setitem__("n", calls["n"] + 1), real_rows(*a, **k))[1])
+    r = client.get("/api/v1/dashboard", headers=H)
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert {"user", "projects", "generations", "processing", "media",
+            "connected_providers", "catalog_models",
+            "recent_generations", "recent_projects"} <= set(d)
+    assert "groq" in d["connected_providers"]
+    assert calls["n"] <= 5, calls  # 4 dashboard + 1 current_user
+
+def test_init_db_is_cheap_noop_after_first():
+    assert core._init_done is True
+    core.init_db()  # must not re-run DDL / raise
+    core.init_db()
+    assert client.get("/api/v1/health").json()["ok"] is True
