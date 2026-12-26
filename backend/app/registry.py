@@ -140,11 +140,40 @@ STYLE_PRESETS = {
  "other": ["3D animation","Original 3D family-animation characters","Horror","Thriller","Nature","Travel","Advertisement","Product commercial","Explainer","Social media reels"],
 }
 
+# Official API-key pages (verified well-known console URLs; omitted where unsure,
+# UI then falls back to docs link). Never a key itself — just where to create one.
+KEY_URLS = {
+ "openrouter": "https://openrouter.ai/keys",
+ "groq": "https://console.groq.com/keys",
+ "gemini": "https://aistudio.google.com/apikey",
+ "veo": "https://aistudio.google.com/apikey",
+ "xai": "https://console.x.ai",
+ "mistral": "https://console.mistral.ai/api-keys",
+ "cerebras": "https://cloud.cerebras.ai",
+ "together": "https://api.together.ai/settings/api-keys",
+ "fireworks": "https://fireworks.ai/account/api-keys",
+ "deepseek": "https://platform.deepseek.com/api_keys",
+ "nvidia_nim": "https://build.nvidia.com/settings/api-keys",
+ "sambanova": "https://cloud.sambanova.ai/apis",
+ "qwen": "https://www.alibabacloud.com/help/en/model-studio/get-api-key",
+ "cloudflare": "https://dash.cloudflare.com/profile/api-tokens",
+ "openai": "https://platform.openai.com/api-keys",
+ "anthropic": "https://console.anthropic.com/settings/keys",
+ "fal": "https://fal.ai/dashboard/keys",
+ "replicate": "https://replicate.com/account/api-tokens",
+ "huggingface": "https://huggingface.co/settings/tokens",
+ "stability": "https://platform.stability.ai/account/keys",
+ "runway": "https://dev.runwayml.com",
+ "elevenlabs": "https://elevenlabs.io/app/settings/api-keys",
+ "youtube": "https://console.cloud.google.com/apis/credentials",
+}
+
 def provider_public(p, cred=None, platform_configured=False):
     configured = bool(cred) or platform_configured
     return {
         "id": p["id"], "name": p["name"], "types": p["types"], "adapter": p["adapter"],
         "base_url": p["base_url"], "docs": p["docs"], "env": p["env"],
+        "key_url": KEY_URLS.get(p["id"]),
         "free_tier": p["free_tier"], "note": p.get("note"),
         "status": ("NOT_IMPLEMENTED" if p["adapter"] == "interface_only"
                    else "CONFIGURED" if configured else "NOT_CONFIGURED"),

@@ -10,7 +10,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, EmailStr, Field
-import asyncio
+import asyncio, hashlib
+import httpx
 
 from . import core, adapters
 from .registry import PROVIDERS, BY_ID, STYLE_PRESETS, provider_public
@@ -44,17 +45,74 @@ def key_for(user_id, provider_id):
         return pk, "platform"
     return None, None
 
+_sb_cache = {}  # sha256(token) -> (expires_at, user dict); brief cache only
+
+def _supabase_user(token: str):
+    """Verify a Supabase Auth access token via GET /auth/v1/user and upsert the
+    local user row (by supabase_id, else link by email). Returns user or None."""
+    if not core.google_enabled() or not token:
+        return None
+    cache_key = hashlib.sha256(token.encode()).hexdigest()
+    hit = _sb_cache.get(cache_key)
+    if hit and hit[0] > time.time():
+        return hit[1]
+    try:
+        r = httpx.get(f"{core.SUPABASE_URL}/auth/v1/user",
+                      headers={"apikey": core.SUPABASE_ANON_KEY,
+                               "Authorization": f"Bearer {token}"}, timeout=15)
+    except Exception:
+        return None
+    if r.status_code != 200:
+        return None
+    sb = r.json() or {}
+    sb_id, email = sb.get("id"), (sb.get("email") or "").strip().lower()
+    if not sb_id or not email:
+        return None
+    meta = sb.get("user_metadata") or {}
+    username = meta.get("full_name") or meta.get("name") or email.split("@")[0]
+    avatar = meta.get("avatar_url") or meta.get("picture")
+    role = "admin" if core.ADMIN_EMAIL and email == core.ADMIN_EMAIL else "user"
+    user = core.one("SELECT id,email,username,role,avatar_url,created_at FROM users WHERE supabase_id=?",
+                    (sb_id,))
+    if not user:
+        user = core.one("SELECT id,email,username,role,avatar_url,created_at FROM users WHERE email=?",
+                        (email,))
+        if user:  # link existing email/password account to Google identity
+            user = {**user, "username": username or user["username"],
+                    "avatar_url": avatar or user.get("avatar_url"), "role": role}
+            core.execute("UPDATE users SET supabase_id=?, avatar_url=COALESCE(?,avatar_url),"
+                         "username=COALESCE(?,username), role=?, updated_at=? WHERE id=?",
+                         (sb_id, avatar, username, role, core.now(), user["id"]))
+        else:
+            uid = core.execute("INSERT INTO users(email,username,password_hash,avatar_url,supabase_id,"
+                               "role,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                               (email, username, "", avatar, sb_id, role, core.now(), core.now()))
+            core.audit(uid, "register_google", email)
+            user = core.one("SELECT id,email,username,role,avatar_url,created_at FROM users WHERE id=?",
+                            (uid,))
+            _sb_cache[cache_key] = (time.time() + 120, user)
+            return user
+    if user["role"] != role or (avatar and user.get("avatar_url") != avatar):
+        core.execute("UPDATE users SET role=?, avatar_url=COALESCE(?,avatar_url), updated_at=? WHERE id=?",
+                     (role, avatar, core.now(), user["id"]))
+        user = {**user, "role": role, "avatar_url": avatar or user.get("avatar_url")}
+    _sb_cache[cache_key] = (time.time() + 120, user)
+    return user
+
 def current_user(request: Request):
     auth = request.headers.get("authorization", "")
     token = auth[7:] if auth.lower().startswith("bearer ") else ""
-    data = core.parse_token(token)
-    if not data:
-        raise HTTPException(401, "Login required")
-    user = core.one("SELECT id,email,username,role,avatar_url,created_at FROM users WHERE id=?",
-                    (data["sub"],))
-    if not user:
+    data = core.parse_token(token)  # Nexora email/password JWT
+    if data:
+        user = core.one("SELECT id,email,username,role,avatar_url,created_at FROM users WHERE id=?",
+                        (data["sub"],))
+        if user:
+            return user
         raise HTTPException(401, "User no longer exists")
-    return user
+    user = _supabase_user(token)  # Supabase Auth (Google) access token
+    if user:
+        return user
+    raise HTTPException(401, "Login required")
 
 def admin_user(user=Depends(current_user)):
     if user["role"] != "admin":
@@ -301,6 +359,14 @@ def startup():
         print("WARNING: JWT_SECRET / ENCRYPTION_SECRET not set — auth/key storage will refuse. See .env.example")
 
 # ---------------- auth ----------------
+@app.get("/api/v1/auth/config")
+def auth_config():
+    """Public config for the frontend. The anon/publishable key is public by
+    design (RLS-guarded); the service-role key is NEVER returned."""
+    return {"supabase_url": core.SUPABASE_URL or None,
+            "supabase_anon_key": core.SUPABASE_ANON_KEY or None,
+            "google_enabled": core.google_enabled()}
+
 @app.post("/api/v1/auth/register")
 def register(body: AuthIn, request: Request):
     rate_limit(request, "register", 10)
@@ -316,7 +382,8 @@ def register(body: AuthIn, request: Request):
                         core.hash_password(body.password), role, core.now(), core.now()))
     core.audit(uid, "register", email)
     return {"token": core.make_token(uid, email, role),
-            "user": {"id": uid, "email": email, "role": role}}
+            "user": {"id": uid, "email": email, "role": role,
+                     "username": body.username or email.split("@")[0], "avatar_url": None}}
 
 @app.post("/api/v1/auth/login")
 def login(body: AuthIn, request: Request):
@@ -326,7 +393,7 @@ def login(body: AuthIn, request: Request):
         raise HTTPException(401, "Invalid email or password")
     return {"token": core.make_token(user["id"], user["email"], user["role"]),
             "user": {"id": user["id"], "email": user["email"], "role": user["role"],
-                     "username": user["username"]}}
+                     "username": user["username"], "avatar_url": user.get("avatar_url")}}
 
 @app.post("/api/v1/auth/logout")
 def logout(user=Depends(current_user)):
@@ -791,6 +858,7 @@ def admin_providers(user=Depends(admin_user)):
 @app.get("/api/v1/health")
 def health():
     return {"ok": True, "app": "NEXORA AI STUDIO", "version": "1.0.0",
+            "db": core.db_mode(), "google_login": core.google_enabled(),
             "secrets_configured": bool(core.JWT_SECRET and core.ENCRYPTION_SECRET),
             "ffmpeg": bool(shutil.which("ffmpeg"))}
 
