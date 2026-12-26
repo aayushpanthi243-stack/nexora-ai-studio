@@ -127,27 +127,34 @@ border:1px solid var(--line);border-radius:99px;padding:8px 14px;font-weight:600
 const $=s=>document.querySelector(s);
 let token=localStorage.getItem('nexora_token')||'';
 let view='overview', cache={}, sb=null, authCfg=null, authKind=token?'email':'';
+let navSeq=0; // navigation generation guard: stale async renders are dropped
 const NAV=[['overview','Overview'],['create','Create Video'],['image','Image Studio'],
 ['anime','Anime Studio'],['cinematic','Cinematic Studio'],['storyboard','Storyboard'],
 ['voice','Voice Studio'],['editor','Video Editor'],['trending','Trending'],
 ['models','Model Explorer'],['projects','Projects'],['history','History'],
 ['providers','Providers'],['usage','Usage'],['settings','Settings']];
 const ICONS={overview:'◆',create:'▶',image:'▣',anime:'✦',cinematic:'🎞',storyboard:'☰',voice:'♪',editor:'✂',trending:'↗',models:'⬡',projects:'▤',history:'◷',providers:'⚿',usage:'◔',settings:'⚙'};
-function toast(m){const t=document.createElement('div');t.className='toast';t.textContent=m;
-document.body.appendChild(t);setTimeout(()=>t.remove(),5200)}
+function toast(m,ms=5200){const t=document.createElement('div');t.className='toast';t.textContent=m;
+document.body.appendChild(t);setTimeout(()=>t.remove(),ms)}
 async function api(path,opts={}){
-  const r=await fetch(path,{...opts,headers:{'Content-Type':'application/json',
-    ...(token?{Authorization:'Bearer '+token}:{}),...(opts.headers||{})}});
+  let r;
+  try{r=await fetch(path,{...opts,headers:{'Content-Type':'application/json',
+    ...(token?{Authorization:'Bearer '+token}:{}),...(opts.headers||{})}})}
+  catch(e){throw new Error('Network error reaching Nexora server: '+e.message)}
   const d=await r.json().catch(()=>({}));
   if(r.status===401&&token&&authKind==='email'){token='';localStorage.removeItem('nexora_token');renderAuth()}
-  if(!r.ok)throw new Error(d.detail||('HTTP '+r.status));
+  if(!r.ok){const det=typeof d.detail==='string'?d.detail
+    :Array.isArray(d.detail)?d.detail.map(x=>x.msg||JSON.stringify(x)).join('; ')
+    :d.detail?JSON.stringify(d.detail):'';
+    throw new Error(det||('HTTP '+r.status+' from Nexora server'))}
   return d}
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function badge(st){const c=/COMPLETED|CONNECTED|CONFIGURED/.test(st)?'b-ok':
   /PROCESSING|SUBMITTED|QUEUED|UNVERIFIED/.test(st)?'b-warn':
   /FAILED|ERROR|NOT_/.test(st)?'b-bad':'';
   return `<span class="badge ${c}">${esc(st)}</span>`}
-function shell(html){
+function shell(html,seq){
+  if(seq!==undefined&&seq!==navSeq)return false; // stale load: user already navigated away
   const me=cache.me||{};
   const chip=me.email?`<div class="userchip">${me.avatar_url
     ?`<img src="${esc(me.avatar_url)}" alt="" referrerpolicy="no-referrer">`
@@ -164,7 +171,8 @@ function shell(html){
   <div style="margin-top:12px"><button class="btn2" style="width:100%" onclick="logout()">Log out</button></div>
   </aside><main class="main">${html}</main></div>`;
   const pv=document.getElementById('provider'),md=document.getElementById('model');
-  if(pv&&md&&window._genType)md.innerHTML=modelOptions(window._genType,pv.value)}
+  if(pv&&md&&window._genType)md.innerHTML=modelOptions(window._genType,pv.value);
+  return true}
 function go(v){view=v;render()}
 async function logout(){token='';authKind='';cache.me=null;
   localStorage.removeItem('nexora_token');
@@ -218,11 +226,15 @@ async function boot(){
   render()}
 async function render(){
   if(!token)return renderAuth();
-  shell('<p class="mut">Loading…</p>');
-  try{await VIEWS[view]()}catch(e){shell(`<h1>Something went wrong</h1>
-    <div class="empty">${esc(e.message)}</div>`)}}
-async function loadProviders(){cache.providers=(await api('/api/v1/providers')).providers;
+  const seq=++navSeq;
+  shell('<p class="mut">Loading…</p>',seq);
+  try{await VIEWS[view](seq)}catch(e){if(seq===navSeq)shell(`<h1>Something went wrong</h1>
+    <div class="empty">${esc(e.message)}</div>`,seq)}}
+async function loadProviders(force){
+  if(!force&&cache.providers&&Date.now()-(cache.providersAt||0)<60000)return cache.providers;
+  cache.providers=(await api('/api/v1/providers')).providers;cache.providersAt=Date.now();
   return cache.providers}
+function invalidateProviders(){cache.providersAt=0;cache.dashboardAt=0}
 function genCard(g){
   let media='';
   if(g.status==='COMPLETED'&&g.output_url){
@@ -262,9 +274,9 @@ function modelOptions(type,pid){
   if(!p)return '';
   return p.models.filter(m=>m.model_type===type)
     .map(m=>`<option value="${esc(m.model_id)}">${esc(m.display_name)} (${esc(m.model_id)})</option>`).join('')}
-function genForm(type,presetStyle=''){window._genType=type;
+function genForm(type,presetStyle=''){window._genType=type;const _pe=cache.pendingEnhanced;cache.pendingEnhanced='';
   return `<div class="card">
-  <label>Prompt</label><textarea id="prompt" placeholder="Describe your ${type}…"></textarea>
+  <label>Prompt</label><textarea id="prompt" placeholder="Describe your ${type}…">${esc(_pe||'')}</textarea>
   <label>Negative prompt (optional)</label><input id="neg">
   <div class="row">
    <div><label>Routing mode</label><select id="routing">
@@ -295,15 +307,26 @@ function genForm(type,presetStyle=''){window._genType=type;
     (required for most video APIs — nothing is charged silently)</label>
   <div style="display:flex;gap:10px;flex-wrap:wrap">
    <button class="btn" id="genbtn" onclick="submitGen('${type}')">Generate ${type}</button>
-   <button class="btn2" onclick="enhancePrompt()">✨ Enhance prompt with AI</button>
+   <button class="btn2" id="enhancebtn" onclick="enhancePrompt()">✨ Enhance prompt with AI</button>
   </div><p class="mut" id="genmsg"></p></div><div id="results" class="grid" style="margin-top:16px"></div>`}
 async function enhancePrompt(){
-  const idea=$('#prompt').value.trim();if(!idea)return toast('Write a short idea first');
-  toast('Enhancing with your configured LLM…');
+  const promptEl=$('#prompt'),idea=promptEl.value.trim();
+  const msg=$('#genmsg'),btn=$('#enhancebtn');
+  if(!idea){if(msg)msg.textContent='Write a short idea first, then enhance.';return toast('Write a short idea first')}
+  if(btn)btn.disabled=true;
+  if(msg)msg.textContent='Enhancing with your configured LLM (free providers, with fallback)…';
   try{const d=await api('/api/v1/prompts/enhance',{method:'POST',body:JSON.stringify(
-    {idea,style:$('#style')?.value||'',allow_paid:$('#paid').checked})});
-    $('#prompt').value=d.result;toast(`Enhanced via ${d.provider_id} · ${d.model_id}`)}
-  catch(e){toast(e.message)}}
+    {idea,style:$('#style')?.value||'',allow_paid:$('#paid')?.checked||false})});
+    if(!d.result||!String(d.result).trim())throw new Error('LLM returned an empty prompt — try again.');
+    if(promptEl.isConnected){promptEl.value=d.result;
+      if(msg)msg.textContent=`Enhanced via ${d.provider_id} · ${d.model_id}`}
+    else{cache.pendingEnhanced=d.result;
+      toast('Enhanced prompt ready — it will be filled in when you open a studio.',9000)}
+    toast(`Enhanced via ${d.provider_id} · ${d.model_id}`)}
+  catch(e){const m='Enhance failed: '+e.message;
+    if(msg&&msg.isConnected)msg.innerHTML=`<span style="color:var(--bad)">${esc(m)}</span>`;
+    toast(m,12000)}
+  finally{if(btn&&btn.isConnected)btn.disabled=false}}
 async function submitGen(type){
   const btn=$('#genbtn');btn.disabled=true;$('#genmsg').textContent='Submitting to provider…';
   const body={generation_type:type,prompt:$('#prompt').value,negative_prompt:$('#neg').value||null,
@@ -321,11 +344,13 @@ async function submitGen(type){
       ?'Job processing at provider — check History, it updates automatically.':'Done.';
     if(d.generations.some(g=>g.status==='FAILED'))
       toast('Provider returned an error — see card for the real reason.')}
-  catch(e){$('#genmsg').textContent=e.message;toast(e.message)}
+  catch(e){$('#genmsg').textContent=e.message;toast(e.message,12000)}cache.dashboardAt=0;
   btn.disabled=false}
 const VIEWS={
-async overview(){
-  const d=await api('/api/v1/dashboard');cache.me=d.user;await loadProviders();
+async overview(seq){
+  if(!cache.dashboard||Date.now()-(cache.dashboardAt||0)>=30000){
+    cache.dashboard=await api('/api/v1/dashboard');cache.dashboardAt=Date.now()}
+  const d=cache.dashboard;cache.me=d.user;await loadProviders();
   shell(`<div class="hero"><h1>Welcome back${d.user.username?', <span class="grad">'+esc(d.user.username)+'</span>':''}</h1>
   <p class="sub">Connected providers: ${d.connected_providers.length?esc(d.connected_providers.join(', ')):'none yet — add a free LLM key (Groq / OpenRouter / Gemini) in Providers to start.'}</p></div>
   <div class="grid">
@@ -342,20 +367,20 @@ async overview(){
    <button class="btn2" onclick="go('providers')">Connect provider keys</button></div></div>
   <h2>Recent generations</h2>
   ${d.recent_generations.length?`<div class="grid">${d.recent_generations.map(genCard).join('')}</div>`
-    :'<div class="empty">No generations yet. Your real provider outputs will appear here.</div>'}`)},
-async create(){await loadProviders();shell(`<h1>Create Video</h1>
-  <p class="sub">Text-to-video / image-to-video via fal.ai, Replicate, Runway, Luma, MiniMax or xAI — with your own keys.</p>${genForm('video')}`)},
-async image(){await loadProviders();shell(`<h1>Image Studio</h1>
-  <p class="sub">Text-to-image via fal.ai, Replicate, Gemini or xAI.</p>${genForm('image')}`)},
-async anime(){await loadProviders();shell(`<h1>Anime Studio</h1>
+    :'<div class="empty">No generations yet. Your real provider outputs will appear here.</div>'}`,seq)},
+async create(seq){await loadProviders();shell(`<h1>Create Video</h1>
+  <p class="sub">Text-to-video / image-to-video via fal.ai, Replicate, Runway, Luma, MiniMax or xAI — with your own keys.</p>${genForm('video')}`,seq)},
+async image(seq){await loadProviders();shell(`<h1>Image Studio</h1>
+  <p class="sub">Text-to-image via fal.ai, Replicate, Gemini or xAI.</p>${genForm('image')}`,seq)},
+async anime(seq){await loadProviders();shell(`<h1>Anime Studio</h1>
   <p class="sub">Original-character anime scenes. Presets: fighting, shonen battle, sword fighting, transformation, dark fantasy.</p>
-  ${genForm('video','anime fighting, dynamic sakuga animation, dramatic speed lines')}`)},
-async cinematic(){await loadProviders();shell(`<h1>Cinematic Studio</h1>
+  ${genForm('video','anime fighting, dynamic sakuga animation, dramatic speed lines')}`,seq)},
+async cinematic(seq){await loadProviders();shell(`<h1>Cinematic Studio</h1>
   <p class="sub">Hollywood cinematic, ultra-realistic, film noir, sci-fi, cyberpunk, documentary presets via the style field.</p>
-  ${genForm('video','Hollywood cinematic, anamorphic lens, dramatic lighting')}`)},
-async voice(){await loadProviders();shell(`<h1>Voice Studio</h1>
-  <p class="sub">Text-to-speech via ElevenLabs (free tier reported; verify on your account).</p>${genForm('audio')}`)},
-async storyboard(){
+  ${genForm('video','Hollywood cinematic, anamorphic lens, dramatic lighting')}`,seq)},
+async voice(seq){await loadProviders();shell(`<h1>Voice Studio</h1>
+  <p class="sub">Text-to-speech via ElevenLabs (free tier reported; verify on your account).</p>${genForm('audio')}`,seq)},
+async storyboard(seq){
   shell(`<h1>Story & Storyboard</h1><p class="sub">Uses your configured LLM (free tiers: Groq, OpenRouter :free, Gemini, NVIDIA NIM…).</p>
   <div class="card"><label>Idea / story</label><textarea id="idea"></textarea>
   <label>Style</label><input id="sstyle" placeholder="anime fighting / cinematic / horror…">
@@ -364,8 +389,8 @@ async storyboard(){
    <button class="btn" onclick="promptTool('story')">Write story + script</button>
    <button class="btn2" onclick="promptTool('storyboard')">Make storyboard</button>
    <button class="btn2" onclick="promptTool('enhance')">Enhance as video prompt</button></div>
-  <div id="sout" style="margin-top:14px"></div></div>`)},
-async editor(){
+  <div id="sout" style="margin-top:14px"></div></div>`,seq)},
+async editor(seq){
   const d=await api('/api/v1/media');
   const vids=d.media.filter(m=>m.media_type==='video');
   shell(`<h1>Video Editor</h1><p class="sub">Select 2+ of your clips and merge them with FFmpeg (real re-encode). Upload clips below.</p>
@@ -379,9 +404,9 @@ async editor(){
     <button class="btn2" onclick="downloadMedia('/api/v1/media/${m.id}/download')">Download</button>
     <button class="btn2 danger" onclick="deleteMedia(${m.id})">Delete</button></div>`).join('')}</div>
   <div style="margin-top:16px"><button class="btn" onclick="mergeClips()">Merge selected clips (FFmpeg)</button></div>`
-  :'<div class="empty">No videos yet — generate one or upload a clip.</div>'}`);
-  hydrateMedia()},
-async trending(){
+  :'<div class="empty">No videos yet — generate one or upload a clip.</div>'}`,seq);
+  if(seq===navSeq)hydrateMedia()},
+async trending(seq){
   const cats=await api('/api/v1/trends/categories');
   shell(`<h1>Trending Explorer</h1><p class="sub">Real YouTube most-popular chart via your YouTube Data API key (10,000 free units/day). No fabricated metrics.</p>
   <div class="card"><div class="row">
@@ -389,16 +414,16 @@ async trending(){
    <div><label>Category</label><select id="cat"><option value="">All</option>
    ${cats.categories.map(c=>`<option value="${c.id}">${c.name}</option>`).join('')}</select></div></div>
    <button class="btn" onclick="loadTrends()">Load real trends</button>
-   <div id="tout" style="margin-top:14px"></div></div>`)},
-async models(){
+   <div id="tout" style="margin-top:14px"></div></div>`,seq)},
+async models(seq){
   const d=await api('/api/v1/models');
   shell(`<h1>Model Explorer</h1><p class="sub">${d.models.length} catalog models. Any model id your account supports can also be typed manually in Manual mode.</p>
   <div class="grid">${d.models.map(m=>`<div class="card"><h3>${esc(m.display_name)}</h3>
    <span class="badge b-acc">${esc(m.provider_name)}</span><span class="badge">${esc(m.model_type)}</span>
    <span class="badge ${m.configured?'b-ok':'b-bad'}">${m.configured?'CONFIGURED':'NOT CONFIGURED'}</span>
    <span class="badge">free tier: ${esc(m.free_tier)}</span>
-   <p class="mut">${esc(m.model_id)}<br>${m.capabilities.map(esc).join(' · ')}</p></div>`).join('')}</div>`)},
-async projects(){
+   <p class="mut">${esc(m.model_id)}<br>${m.capabilities.map(esc).join(' · ')}</p></div>`).join('')}</div>`,seq)},
+async projects(seq){
   const d=await api('/api/v1/projects');
   shell(`<h1>Projects</h1><p class="sub">Organize scenes, generations and exports.</p>
   <div class="card"><div class="row"><div><label>Title</label><input id="ptitle"></div>
@@ -411,17 +436,17 @@ async projects(){
     <h3>${esc(p.title)}</h3><span class="badge">${esc(p.project_type)}</span>
     <p class="mut">${esc(p.description||'')}</p>
     <button class="btn2 danger" onclick="deleteProject(${p.id})">Delete</button></div>`).join('')}</div>`
-   :'<div class="empty">No projects yet.</div>'}`)},
-async history(){
+   :'<div class="empty">No projects yet.</div>'}`,seq)},
+async history(seq){
   const d=await api('/api/v1/generations?limit=60');
   shell(`<h1>Generation History</h1><p class="sub">Real job states from providers. Processing jobs update via the queue worker.</p>
   ${d.generations.length?`<div class="grid">${d.generations.map(genCard).join('')}</div>`
-   :'<div class="empty">Nothing generated yet.</div>'}`);
-  hydrateMedia();
+   :'<div class="empty">Nothing generated yet.</div>'}`,seq);
+  if(seq===navSeq)hydrateMedia();
   if(d.generations.some(g=>g.status==='PROCESSING'))
     setTimeout(()=>{if(view==='history')render()},8000)},
-async providers(){
-  const d=await api('/api/v1/providers');cache.providers=d.providers;
+async providers(seq){
+  const providers=await loadProviders();const d={providers,free_video_note:'No provider currently documents free API video generation. Free-first routing uses documented free tiers (mostly LLM/TTS); video needs your own provider credits with allow_paid enabled.'};
   const freeCount=d.providers.filter(p=>p.free_tier==='possible').length;
   shell(`<h1>Providers & API Keys</h1><p class="sub">${esc(d.free_video_note)}<br>
   <b style="color:#7dd3fc">${freeCount} providers have a documented free tier</b> — start with
@@ -460,8 +485,8 @@ async providers(){
     <button class="btn2 danger" onclick="deleteProvider('${p.id}')">Remove key</button>`:''}
    </div>`:'<p class="mut">Adapter interface only — see note. Not faked as working.</p>'}
   </div>`).join('')}</div>
-  <div class="empty" id="pnone" style="display:none">No providers match that filter.</div>`)},
-async usage(){
+  <div class="empty" id="pnone" style="display:none">No providers match that filter.</div>`,seq)},
+async usage(seq){
   const [u,up,h]=await Promise.all([api('/api/v1/usage'),api('/api/v1/usage/providers'),
     api('/api/v1/usage/history?limit=30')]);
   shell(`<h1>Usage & Limits</h1><p class="sub">Remaining quota: ${esc(u.remaining_quota)}</p>
@@ -472,8 +497,8 @@ async usage(){
   <h2>Recent usage</h2><div class="card">${h.history.length?
     h.history.map(x=>`<p class="mut">${new Date(x.created_at*1000).toLocaleString()} ·
     ${esc(x.provider_id)} · ${esc(x.model_id||'')} · ${badge(x.status)}</p>`).join('')
-    :'<p class="mut">No usage recorded yet.</p>'}</div>`)},
-async settings(){
+    :'<p class="mut">No usage recorded yet.</p>'}</div>`,seq)},
+async settings(seq){
   const me=await api('/api/v1/auth/me');const h=await api('/api/v1/health');
   let admin='';
   if(me.role==='admin'){const a=await api('/api/v1/admin/overview');
@@ -495,14 +520,16 @@ async settings(){
   FFmpeg: ${h.ffmpeg?'available':'missing'} · API docs: <a href="/docs" target="_blank">/docs</a></p>
   <p class="mut">Your provider keys are encrypted at rest (Fernet) and never returned by the API.
   Delete any key anytime in Providers.</p>
-  <button class="btn2" onclick="logout()">Log out</button></div>${admin}`)},
+  <button class="btn2" onclick="logout()">Log out</button></div>${admin}`,seq)},
 };
 async function promptTool(kind){
   $('#sout').innerHTML='<p class="mut">Asking your LLM…</p>';
   try{const d=await api('/api/v1/prompts/'+kind,{method:'POST',body:JSON.stringify(
     {idea:$('#idea').value,style:$('#sstyle').value,allow_paid:$('#spaid').checked})});
     $('#sout').innerHTML=`<p class="mut">via ${esc(d.provider_id)} · ${esc(d.model_id)}</p><pre>${esc(d.result)}</pre>`}
-  catch(e){$('#sout').innerHTML=`<p style="color:var(--bad)">${esc(e.message)}</p>`}}
+  catch(e){const out=$('#sout');
+    if(out)out.innerHTML=`<p style="color:var(--bad)">${esc(e.message)}</p>`;
+    toast(e.message,12000)}}
 async function uploadFile(){
   const f=$('#upfile').files[0];if(!f)return toast('Choose a file first');
   const fd=new FormData();fd.append('file',f);
@@ -553,12 +580,12 @@ async function connectProvider(id){
   toast('Saving encrypted + testing against provider…');
   try{const d=await api('/api/v1/providers/connect',{method:'POST',
     body:JSON.stringify({provider_id:id,api_key:key})});
-    toast(d.test.status+': '+d.test.detail);render()}catch(e){toast(e.message)}}
+    toast(d.test.status+': '+d.test.detail);invalidateProviders();render()}catch(e){toast(e.message)}}
 async function testProvider(id){
   try{const d=await api(`/api/v1/providers/${id}/test`,{method:'POST'});
-    toast(d.test.status+': '+d.test.detail);render()}catch(e){toast(e.message)}}
-async function toggleProvider(id){await api(`/api/v1/providers/${id}/toggle`,{method:'POST'});render()}
+    toast(d.test.status+': '+d.test.detail);invalidateProviders();render()}catch(e){toast(e.message)}}
+async function toggleProvider(id){await api(`/api/v1/providers/${id}/toggle`,{method:'POST'});invalidateProviders();render()}
 async function deleteProvider(id){await api('/api/v1/providers/'+id,{method:'DELETE'});
-  toast('Key removed');render()}
+  toast('Key removed');invalidateProviders();render()}
 boot();
 </script></body></html>
