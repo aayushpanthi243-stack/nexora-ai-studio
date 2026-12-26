@@ -73,9 +73,22 @@ def test_connection(provider_id, key):
         return {"ok": False, "status": "NETWORK_ERROR", "detail": str(e)[:400]}
 
 # ---------------- LLM ----------------
+LLM_TIMEOUT = httpx.Timeout(50.0, connect=15.0)  # prompt tools must fail over, not hang
+
 def llm_chat(provider_id, key, model, system, user, temperature=0.7):
     p = BY_ID[provider_id]
-    with httpx.Client(timeout=TIMEOUT) as c:
+    try:
+        return _llm_chat(provider_id, key, model, system, user, temperature)
+    except ProviderError:
+        raise
+    except httpx.HTTPError as e:
+        raise ProviderError(f"{p['name']}: network/timeout error — {e}")
+    except (KeyError, IndexError, TypeError, ValueError) as e:
+        raise ProviderError(f"{p['name']}: unexpected response shape ({e!r})")
+
+def _llm_chat(provider_id, key, model, system, user, temperature=0.7):
+    p = BY_ID[provider_id]
+    with httpx.Client(timeout=LLM_TIMEOUT) as c:
         if p["adapter"] == "gemini":
             r = c.post(f"{p['base_url']}/models/{model}:generateContent",
                        headers=headers_for(p, key),
@@ -95,7 +108,7 @@ def llm_chat(provider_id, key, model, system, user, temperature=0.7):
                                       {"role": "user", "content": user}]})
         if r.status_code >= 300: _err(r, p["name"])
         data = r.json()
-        return {"text": data["choices"][0]["message"]["content"],
+        return {"text": data["choices"][0]["message"].get("content") or "",
                 "usage": data.get("usage"), "quota_headers": _quota_headers(r)}
 
 # ---------------- generation submit ----------------

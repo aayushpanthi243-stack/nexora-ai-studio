@@ -32,9 +32,16 @@ def cred_for(user_id, provider_id):
     return core.one("SELECT * FROM provider_credentials WHERE user_id=? AND provider_id=?",
                     (user_id, provider_id))
 
-def key_for(user_id, provider_id):
+def creds_map(user_id):
+    """All of a user's provider credentials in ONE query (was 1 query/provider,
+    which made /providers and routing crawl against remote Postgres)."""
+    return {r["provider_id"]: r for r in core.rows(
+        "SELECT * FROM provider_credentials WHERE user_id=?", (user_id,))}
+
+def key_for(user_id, provider_id, cred="__lookup__"):
     """Returns (key, source) or (None, None). User key wins; platform key only if owner enabled it."""
-    cred = cred_for(user_id, provider_id)
+    if cred == "__lookup__":
+        cred = cred_for(user_id, provider_id)
     if cred and cred["enabled"]:
         try:
             return core.decrypt_key(cred["encrypted_api_key"]), "user"
@@ -182,6 +189,7 @@ def eligible(user_id, gen_type, allow_paid):
     """Configured providers with a catalog model of gen_type. Free-first honesty:
     free_tier 'possible' only counts as free-eligible; 'unknown'/'paid' need allow_paid."""
     out = []
+    creds = creds_map(user_id)
     for p in PROVIDERS:
         if p["adapter"] == "interface_only":
             continue
@@ -189,7 +197,7 @@ def eligible(user_id, gen_type, allow_paid):
         models = [m for m in p["models"] if m["model_type"] == want]
         if not models:
             continue
-        key, _ = key_for(user_id, p["id"])
+        key, _ = key_for(user_id, p["id"], creds.get(p["id"]))
         if not key:
             continue
         free_ok = p["free_tier"] == "possible"
@@ -406,10 +414,8 @@ def me(user=Depends(current_user)):
 # ---------------- providers / models ----------------
 @app.get("/api/v1/providers")
 def list_providers(user=Depends(current_user)):
-    out = []
-    for p in PROVIDERS:
-        cred = cred_for(user["id"], p["id"])
-        out.append(provider_public(p, cred, bool(platform_key(p))))
+    creds = creds_map(user["id"])
+    out = [provider_public(p, creds.get(p["id"]), bool(platform_key(p))) for p in PROVIDERS]
     return {"providers": out,
             "free_video_note": "No provider currently documents free API video generation. "
                                "Free-first routing uses documented free tiers (mostly LLM/TTS); "
@@ -488,11 +494,12 @@ def provider_quota(provider_id: str, user=Depends(current_user)):
 @app.get("/api/v1/models")
 def list_models(user=Depends(current_user), type: str | None = None):
     out = []
+    creds = creds_map(user["id"])
     for p in PROVIDERS:
         for m in p["models"]:
             if type and m["model_type"] != type:
                 continue
-            cred = cred_for(user["id"], p["id"])
+            cred = creds.get(p["id"])
             out.append({**m, "provider_id": p["id"], "provider_name": p["name"],
                         "free_tier": p["free_tier"],
                         "configured": bool(cred) or bool(platform_key(p))})
@@ -554,29 +561,49 @@ def retry_generation(gen_id: int, user=Depends(current_user)):
     return {"generations": [run_generation(user, body, BY_ID[gen["provider_id"]], gen["model_id"])]}
 
 # ---------------- prompt tools (LLM) ----------------
-def llm_route(user, body: PromptIn):
-    gen = GenerationIn(generation_type="text", prompt=body.idea,
-                       provider_id=body.provider_id, model_id=body.model_id,
-                       routing_mode="manual" if body.provider_id else "auto_free",
-                       allow_paid=body.allow_paid)
-    if body.provider_id and not body.model_id:
-        models = [m for m in BY_ID[body.provider_id]["models"] if m["model_type"] == "llm"]
-        if models:
-            gen.model_id = models[0]["model_id"]
-    return select_route(user["id"], gen)[0]
+def llm_routes(user, body: PromptIn):
+    """Ordered (provider, model) candidates for prompt tools. Manual = exactly
+    that provider. Otherwise every eligible free LLM, fastest first, so a slow/
+    failing/empty free router falls back instead of silently doing nothing."""
+    if body.provider_id:
+        gen = GenerationIn(generation_type="text", prompt=body.idea,
+                           provider_id=body.provider_id, model_id=body.model_id,
+                           routing_mode="manual", allow_paid=body.allow_paid)
+        if not body.model_id:
+            models = [m for m in BY_ID[body.provider_id]["models"] if m["model_type"] == "llm"]
+            if models:
+                gen.model_id = models[0]["model_id"]
+        return select_route(user["id"], gen)
+    pool = eligible(user["id"], "text", body.allow_paid)
+    if not pool:
+        raise HTTPException(409, "No eligible free LLM provider is configured. "
+                                 "Connect Groq/OpenRouter/Gemini in Providers, or allow paid.")
+    pool.sort(key=lambda x: (0 if x[2] else 1,
+                             -max(m["speed_rank"] for m in x[1]),
+                             -max(m["quality_rank"] for m in x[1])))
+    return [(p, max(models, key=lambda m: (m["speed_rank"], m["quality_rank"]))["model_id"])
+            for p, models, _ in pool[:3]]
 
 def llm_call(user, body: PromptIn, system: str, user_prompt: str):
-    provider, model = llm_route(user, body)
-    key, _ = key_for(user["id"], provider["id"])
-    try:
-        res = adapters.llm_chat(provider["id"], key, model, system, user_prompt)
-    except adapters.ProviderError as e:
-        record_usage(user["id"], provider["id"], model, "FAILED")
-        raise HTTPException(502, str(e))
-    record_usage(user["id"], provider["id"], model, "COMPLETED",
-                 res.get("usage"), res.get("quota_headers"))
-    mark_cred(user["id"], provider["id"], "CONNECTED")
-    return {"provider_id": provider["id"], "model_id": model, "result": res["text"]}
+    errors = []
+    for provider, model in llm_routes(user, body):
+        key, _ = key_for(user["id"], provider["id"])
+        try:
+            res = adapters.llm_chat(provider["id"], key, model, system, user_prompt)
+            text = (res.get("text") or "").strip()
+            if not text:
+                raise adapters.ProviderError(
+                    f"{provider['name']} returned an empty response (model {model})")
+        except adapters.ProviderError as e:
+            record_usage(user["id"], provider["id"], model, "FAILED")
+            errors.append(str(e))
+            continue
+        record_usage(user["id"], provider["id"], model, "COMPLETED",
+                     res.get("usage"), res.get("quota_headers"))
+        mark_cred(user["id"], provider["id"], "CONNECTED")
+        return {"provider_id": provider["id"], "model_id": model, "result": text,
+                "fallback_errors": errors}
+    raise HTTPException(502, "All configured LLM providers failed: " + " | ".join(errors))
 
 @app.post("/api/v1/prompts/enhance")
 def enhance(body: PromptIn, user=Depends(current_user)):
