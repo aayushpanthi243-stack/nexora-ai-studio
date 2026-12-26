@@ -179,3 +179,36 @@ def test_provider_key_urls_and_free_badges():
     assert by["gemini"]["key_url"] == "https://aistudio.google.com/apikey"
     assert by["groq"]["free_tier"] == "possible"
     assert all("key_url" in p for p in d["providers"])
+
+def test_enhance_fallback_and_error_surfacing(monkeypatch):
+    monkeypatch.setattr(adapters, "test_connection",
+                        lambda pid, key: {"ok": True, "status": "CONNECTED", "detail": "mocked"})
+    client.post("/api/v1/providers/connect", headers=H,
+                json={"provider_id": "openrouter", "api_key": "or-test-key"})
+    calls = []
+    def flaky(pid, key, model, system, user, temperature=0.7):
+        calls.append(pid)
+        if pid == "groq":
+            return {"text": "   ", "usage": {}, "quota_headers": {}}  # empty -> must fall back
+        return {"text": "fallback enhanced prompt", "usage": {}, "quota_headers": {}}
+    monkeypatch.setattr(adapters, "llm_chat", flaky)
+    r = client.post("/api/v1/prompts/enhance", headers=H,
+                    json={"idea": "anime fight", "allow_paid": False})
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert d["result"] == "fallback enhanced prompt" and d["provider_id"] == "openrouter"
+    assert calls[0] == "groq" and d["fallback_errors"]  # failure recorded, not silent
+    # all providers fail -> visible 502 with each provider's real error in detail
+    def boom(pid, key, model, system, user, temperature=0.7):
+        raise adapters.ProviderError(f"{pid}: HTTP 429 rate limited")
+    monkeypatch.setattr(adapters, "llm_chat", boom)
+    r = client.post("/api/v1/prompts/enhance", headers=H,
+                    json={"idea": "anime fight", "allow_paid": False})
+    assert r.status_code == 502
+    assert "groq" in r.json()["detail"] and "openrouter" in r.json()["detail"]
+
+def test_frontend_nav_guard_and_visible_enhance_errors():
+    html = client.get("/").text
+    assert "navSeq" in html and "seq!==navSeq" in html  # stale renders dropped
+    assert "Enhance failed: " in html and "id=\"enhancebtn\"" in html
+    assert "pendingEnhanced" in html  # result survives navigating away mid-enhance
