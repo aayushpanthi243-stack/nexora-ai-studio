@@ -123,3 +123,59 @@ def test_registry_no_fake_free_video():
         for m in p["models"]:
             if m["model_type"] == "video":
                 assert p["free_tier"] != "possible", p["id"]
+
+def test_auth_config_and_db_mode(monkeypatch):
+    d = client.get("/api/v1/auth/config").json()
+    assert set(d) == {"supabase_url", "supabase_anon_key", "google_enabled"}
+    assert d["google_enabled"] is False  # no Supabase env in tests: honest
+    assert "service" not in str(d).lower()
+    h = client.get("/api/v1/health").json()
+    assert h["db"] == "sqlite" and h["google_login"] is False
+    monkeypatch.setattr(core, "SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setattr(core, "SUPABASE_ANON_KEY", "anon-public-key")
+    monkeypatch.setattr(core, "SUPABASE_SERVICE_ROLE_KEY", "service-secret-value")
+    d = client.get("/api/v1/auth/config").json()
+    assert d["google_enabled"] is True and d["supabase_anon_key"] == "anon-public-key"
+    assert "service-secret-value" not in str(d)  # service role never exposed
+
+class _FakeResp:
+    def __init__(self, code, payload): self.status_code, self._p = code, payload
+    def json(self): return self._p
+
+def test_supabase_google_token_upsert(monkeypatch):
+    monkeypatch.setattr(core, "SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setattr(core, "SUPABASE_ANON_KEY", "anon-public-key")
+    main._sb_cache.clear()
+    calls = []
+    def fake_get(url, headers=None, timeout=None):
+        calls.append((url, headers))
+        assert url == "https://example.supabase.co/auth/v1/user"
+        assert headers["apikey"] == "anon-public-key"
+        if headers["Authorization"] == "Bearer good-google-token":
+            return _FakeResp(200, {"id": "sb-uuid-1", "email": "admin@nexora.test",
+                "user_metadata": {"full_name": "Admin Google",
+                                  "avatar_url": "https://img.example/a.png"}})
+        return _FakeResp(401, {"msg": "invalid"})
+    monkeypatch.setattr(main.httpx, "get", fake_get)
+    r = client.get("/api/v1/auth/me", headers={"Authorization": "Bearer good-google-token"})
+    assert r.status_code == 200, r.text
+    me = r.json()
+    assert me["email"] == "admin@nexora.test" and me["username"] == "Admin Google"
+    assert me["avatar_url"] == "https://img.example/a.png"
+    assert me["role"] == "admin"  # email == ADMIN_EMAIL
+    # second call served from brief cache, same local user (no duplicate)
+    r2 = client.get("/api/v1/auth/me", headers={"Authorization": "Bearer good-google-token"})
+    assert r2.json()["id"] == me["id"] and len(calls) == 1
+    # bad token rejected; email/password JWT still works alongside
+    assert client.get("/api/v1/auth/me",
+                      headers={"Authorization": "Bearer nope"}).status_code == 401
+    assert client.get("/api/v1/auth/me", headers=H).status_code == 200
+
+def test_provider_key_urls_and_free_badges():
+    d = client.get("/api/v1/providers", headers=H).json()
+    by = {p["id"]: p for p in d["providers"]}
+    assert by["groq"]["key_url"] == "https://console.groq.com/keys"
+    assert by["openrouter"]["key_url"] == "https://openrouter.ai/keys"
+    assert by["gemini"]["key_url"] == "https://aistudio.google.com/apikey"
+    assert by["groq"]["free_tier"] == "possible"
+    assert all("key_url" in p for p in d["providers"])
