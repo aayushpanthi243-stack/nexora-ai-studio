@@ -820,10 +820,9 @@ def trend_ideas(body: TrendAnalyzeIn, user=Depends(current_user)):
 # ---------------- usage / dashboard / admin ----------------
 @app.get("/api/v1/usage")
 def usage(user=Depends(current_user)):
-    total = core.one("SELECT COUNT(*) c FROM usage_records WHERE user_id=?", (user["id"],))
     by_status = core.rows("SELECT status,COUNT(*) c FROM usage_records WHERE user_id=? GROUP BY status",
                           (user["id"],))
-    return {"total_requests": total["c"], "by_status": by_status,
+    return {"total_requests": sum(r["c"] for r in by_status), "by_status": by_status,
             "remaining_quota": "Unknown (providers do not expose it via API here)"}
 
 @app.get("/api/v1/usage/providers")
@@ -839,31 +838,43 @@ def usage_history(user=Depends(current_user), limit: int = 100):
 
 @app.get("/api/v1/dashboard")
 def dashboard(user=Depends(current_user)):
-    connected = [p["id"] for p in PROVIDERS
-                 if cred_for(user["id"], p["id"]) or platform_key(p)]
+    # Was 27 cred_for() queries (one per provider) + 6 count/list queries,
+    # each on a fresh Postgres connection -> >30s. Now 4 queries total on
+    # the warm connection: counts in one subselect query, creds in one.
+    uid = user["id"]
+    counts = core.one(
+        "SELECT (SELECT COUNT(*) FROM projects WHERE user_id=?) AS projects,"
+        "(SELECT COUNT(*) FROM generations WHERE user_id=?) AS generations,"
+        "(SELECT COUNT(*) FROM generations WHERE user_id=? AND status='PROCESSING') AS processing,"
+        "(SELECT COUNT(*) FROM media_assets WHERE user_id=?) AS media",
+        (uid, uid, uid, uid))
+    cred_ids = {r["provider_id"] for r in core.rows(
+        "SELECT provider_id FROM provider_credentials WHERE user_id=?", (uid,))}
+    connected = [p["id"] for p in PROVIDERS if p["id"] in cred_ids or platform_key(p)]
     return {
         "user": user,
-        "projects": core.one("SELECT COUNT(*) c FROM projects WHERE user_id=?", (user["id"],))["c"],
-        "generations": core.one("SELECT COUNT(*) c FROM generations WHERE user_id=?", (user["id"],))["c"],
-        "processing": core.one("SELECT COUNT(*) c FROM generations WHERE user_id=? AND status='PROCESSING'",
-                               (user["id"],))["c"],
-        "media": core.one("SELECT COUNT(*) c FROM media_assets WHERE user_id=?", (user["id"],))["c"],
+        "projects": counts["projects"],
+        "generations": counts["generations"],
+        "processing": counts["processing"],
+        "media": counts["media"],
         "connected_providers": connected,
         "catalog_models": sum(len(p["models"]) for p in PROVIDERS),
         "recent_generations": core.rows("SELECT id,generation_type,provider_id,model_id,status,prompt,created_at "
                                         "FROM generations WHERE user_id=? ORDER BY created_at DESC LIMIT 8",
-                                        (user["id"],)),
+                                        (uid,)),
         "recent_projects": core.rows("SELECT * FROM projects WHERE user_id=? ORDER BY updated_at DESC LIMIT 6",
-                                     (user["id"],)),
+                                     (uid,)),
     }
 
 @app.get("/api/v1/admin/overview")
 def admin_overview(user=Depends(admin_user)):
-    return {"users": core.one("SELECT COUNT(*) c FROM users")["c"],
-            "generations": core.one("SELECT COUNT(*) c FROM generations")["c"],
-            "failed": core.one("SELECT COUNT(*) c FROM generations WHERE status='FAILED'")["c"],
-            "processing": core.one("SELECT COUNT(*) c FROM generations WHERE status='PROCESSING'")["c"],
-            "media_files": core.one("SELECT COUNT(*) c FROM media_assets")["c"]}
+    c = core.one(
+        "SELECT (SELECT COUNT(*) FROM users) AS users,"
+        "(SELECT COUNT(*) FROM generations) AS generations,"
+        "(SELECT COUNT(*) FROM generations WHERE status='FAILED') AS failed,"
+        "(SELECT COUNT(*) FROM generations WHERE status='PROCESSING') AS processing,"
+        "(SELECT COUNT(*) FROM media_assets) AS media_files")
+    return dict(c)
 
 @app.get("/api/v1/admin/users")
 def admin_users(user=Depends(admin_user)):
@@ -876,11 +887,11 @@ def admin_jobs(user=Depends(admin_user)):
 
 @app.get("/api/v1/admin/providers")
 def admin_providers(user=Depends(admin_user)):
+    counts = {r["provider_id"]: r["c"] for r in core.rows(
+        "SELECT provider_id,COUNT(*) c FROM provider_credentials GROUP BY provider_id")}
     return {"providers": [{"id": p["id"], "name": p["name"], "adapter": p["adapter"],
                            "free_tier": p["free_tier"],
-                           "users_connected": core.one(
-                               "SELECT COUNT(*) c FROM provider_credentials WHERE provider_id=?",
-                               (p["id"],))["c"]} for p in PROVIDERS]}
+                           "users_connected": counts.get(p["id"], 0)} for p in PROVIDERS]}
 
 @app.get("/api/v1/health")
 def health():

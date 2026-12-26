@@ -1,5 +1,5 @@
 """Core: config, database (Supabase Postgres via DATABASE_URL, else SQLite), security."""
-import base64, hashlib, hmac, json, os, secrets, sqlite3, time
+import base64, hashlib, hmac, json, os, secrets, sqlite3, threading, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -114,48 +114,121 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url TEXT;
 
 def now(): return int(time.time())
 
-def db():
-    """SQLite connection (local/tests). Postgres path is in _pg()."""
+# --- connection reuse -------------------------------------------------------
+# Previously EVERY rows()/one()/execute() opened a brand-new Postgres
+# connection (TCP+TLS+auth to the Supabase pooler, ~0.3-1s each), and the
+# dashboard alone made 30+ queries -> >30s Overview. Now each thread keeps
+# ONE warm connection and reuses it across queries/requests (FastAPI sync
+# endpoints run in a threadpool; a warm serverless container keeps its
+# threads). Dead connections are detected and replaced; reads retry once
+# on a fresh connection. prepare_threshold=None is kept (pgbouncer
+# transaction-mode safe) and autocommit avoids idle-in-transaction holds.
+_local = threading.local()
+_init_done = False
+_PG_IDLE_PING = 30  # ping only if idle this long (pooler may drop idle conns)
+
+def _sqlite_conn():
+    conn = getattr(_local, "sqlite", None)
+    if conn is not None and getattr(_local, "sqlite_path", None) == str(DB_PATH):
+        return conn
+    if conn is not None:
+        try: conn.close()
+        except Exception: pass
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     STORAGE.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
+    _local.sqlite, _local.sqlite_path = conn, str(DB_PATH)
     return conn
 
-def _pg():
+def db():
+    """SQLite connection (local/tests), cached per thread. Do not close."""
+    return _sqlite_conn()
+
+def _pg_new():
     import psycopg
     from psycopg.rows import dict_row
     STORAGE.mkdir(parents=True, exist_ok=True)
     # prepare_threshold=None: safe with Supabase transaction-mode pooler (pgbouncer)
-    return psycopg.connect(DATABASE_URL, row_factory=dict_row,
+    return psycopg.connect(DATABASE_URL, row_factory=dict_row, autocommit=True,
                            prepare_threshold=None, connect_timeout=15)
+
+def _pg_drop():
+    conn = getattr(_local, "pg", None)
+    _local.pg = None
+    if conn is not None:
+        try: conn.close()
+        except Exception: pass
+
+def _pg():
+    """Warm per-thread Postgres connection (reused, health-checked if idle)."""
+    conn = getattr(_local, "pg", None)
+    if conn is not None and (conn.closed or conn.broken):
+        _pg_drop(); conn = None
+    if conn is not None and time.time() - getattr(_local, "pg_last", 0) > _PG_IDLE_PING:
+        try:
+            conn.execute("SELECT 1").fetchone()
+        except Exception:
+            _pg_drop(); conn = None
+    if conn is None:
+        conn = _pg_new()
+        _local.pg = conn
+    _local.pg_last = time.time()
+    return conn
+
+def _pg_errors():
+    import psycopg
+    return (psycopg.OperationalError, psycopg.InterfaceError)
 
 def _translate(sql):
     return sql.replace("?", "%s")
 
 def init_db():
+    """Create schema if needed. Cheap no-op once done in this process, and
+    on Postgres a single existence check instead of ~18 DDL round trips on
+    every cold start (tables already exist in Supabase)."""
+    global _init_done
+    if _init_done:
+        return
     if DATABASE_URL:
-        with _pg() as c:
+        c = _pg()
+        ok = c.execute(
+            "SELECT to_regclass('public.users') IS NOT NULL "
+            "AND to_regclass('public.generations') IS NOT NULL "
+            "AND EXISTS(SELECT 1 FROM information_schema.columns "
+            "WHERE table_name='users' AND column_name='supabase_id') AS ok"
+        ).fetchone()["ok"]
+        if not ok:
             for stmt in PG_SCHEMA.split(";"):
                 if stmt.strip():
                     c.execute(stmt)
-            c.commit()
+        _local.pg_last = time.time()
+        _init_done = True
         return
-    with db() as c:
+    c = _sqlite_conn()
+    exists = c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='users'").fetchone()
+    if not exists:
         c.executescript(SCHEMA)
-        cols = {r[1] for r in c.execute("PRAGMA table_info(users)")}
-        if "supabase_id" not in cols:  # migrate pre-Google-login local DBs
-            c.execute("ALTER TABLE users ADD COLUMN supabase_id TEXT")
-            c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_supabase ON users(supabase_id)")
+    cols = {r[1] for r in c.execute("PRAGMA table_info(users)")}
+    if "supabase_id" not in cols:  # migrate pre-Google-login local DBs
+        c.execute("ALTER TABLE users ADD COLUMN supabase_id TEXT")
+        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_supabase ON users(supabase_id)")
+    c.commit()
+    _init_done = True
 
 def rows(sql, args=()):
     if DATABASE_URL:
-        with _pg() as c:
-            return c.execute(_translate(sql), args).fetchall()
-    with db() as c:
-        return [dict(r) for r in c.execute(sql, args).fetchall()]
+        q = _translate(sql)
+        try:
+            out = _pg().execute(q, args).fetchall()
+        except _pg_errors():
+            _pg_drop()  # stale pooled connection: retry read once, fresh
+            out = _pg().execute(q, args).fetchall()
+        _local.pg_last = time.time()
+        return out
+    return [dict(r) for r in _sqlite_conn().execute(sql, args).fetchall()]
 
 def one(sql, args=()):
     r = rows(sql, args)
@@ -168,14 +241,18 @@ def execute(sql, args=()):
         is_insert = q.lstrip().upper().startswith("INSERT")
         if is_insert and "RETURNING" not in q.upper():
             q += " RETURNING id"
-        with _pg() as c:
-            cur = c.execute(q, args)
-            result = cur.fetchone()["id"] if is_insert else cur.rowcount
-            c.commit()
-            return result
-    with db() as c:
-        cur = c.execute(sql, args)
-        return cur.lastrowid
+        try:
+            cur = _pg().execute(q, args)
+        except _pg_errors():
+            _pg_drop()  # never blind-retry a write (could duplicate); next call reconnects
+            raise
+        result = cur.fetchone()["id"] if is_insert else cur.rowcount
+        _local.pg_last = time.time()
+        return result
+    c = _sqlite_conn()
+    cur = c.execute(sql, args)
+    c.commit()
+    return cur.lastrowid
 
 # ---------- passwords / JWT (HS256) ----------
 def hash_password(pw: str) -> str:
