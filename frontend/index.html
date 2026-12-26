@@ -47,6 +47,11 @@ align-items:center;justify-content:center;font-weight:800;color:#fff;flex:0 0 34
 .userchip .em{font-size:11px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:130px}
 .main{flex:1;padding:32px 34px;max-width:1280px;margin:0 auto;width:100%;animation:fade .35s ease}
 @keyframes fade{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+@keyframes pulse{0%,100%{opacity:.45}50%{opacity:.9}}
+.skel{border:1px solid var(--line);border-radius:var(--r);min-height:96px;
+background:linear-gradient(120deg,rgba(139,92,246,.14),rgba(56,189,248,.08));
+animation:pulse 1.2s ease-in-out infinite}
+.skel.hero-s{min-height:128px;margin-bottom:20px}
 h1{font-family:"Space Grotesk",Inter,sans-serif;font-size:30px;margin:0 0 6px;letter-spacing:-.01em}
 h1 .grad{background:linear-gradient(90deg,var(--acc),var(--acc2));
 -webkit-background-clip:text;background-clip:text;color:transparent}
@@ -128,6 +133,23 @@ const $=s=>document.querySelector(s);
 let token=localStorage.getItem('nexora_token')||'';
 let view='overview', cache={}, sb=null, authCfg=null, authKind=token?'email':'';
 let navSeq=0; // navigation generation guard: stale async renders are dropped
+// Stale-while-revalidate cache (localStorage): Overview/providers render
+// instantly from the last visit, then refresh in the background. Contains
+// only display data (counts, provider status) — NEVER key values (the API
+// never returns them). Owner-tagged + cleared on logout/login so a
+// different user on this browser never sees the previous user's data.
+function swrGet(k){try{const v=JSON.parse(localStorage.getItem('nexora_swr_'+k)||'null');
+  return v&&v.data?v:null}catch(e){return null}}
+function swrSet(k,data,owner){try{localStorage.setItem('nexora_swr_'+k,
+  JSON.stringify({at:Date.now(),owner:owner??(cache.me&&cache.me.email)??null,data}))}catch(e){}}
+function tokenEmail(){try{const p=JSON.parse(atob(token.split('.')[1]
+  .replace(/-/g,'+').replace(/_/g,'/')));return (p.email||'').toLowerCase()||null}catch(e){return null}}
+function swrClear(){try{localStorage.removeItem('nexora_swr_dashboard');
+  localStorage.removeItem('nexora_swr_providers')}catch(e){}
+  cache.dashboard=null;cache.dashboardAt=0;cache.providers=null;cache.providersAt=0}
+function skeleton(){return `<div class="skel hero-s"></div><div class="grid">
+  <div class="skel"></div><div class="skel"></div><div class="skel"></div><div class="skel"></div></div>
+  <p class="mut" style="margin-top:14px">Loading your studio…</p>`}
 const NAV=[['overview','Overview'],['create','Create Video'],['image','Image Studio'],
 ['anime','Anime Studio'],['cinematic','Cinematic Studio'],['storyboard','Storyboard'],
 ['voice','Voice Studio'],['editor','Video Editor'],['trending','Trending'],
@@ -174,7 +196,7 @@ function shell(html,seq){
   if(pv&&md&&window._genType)md.innerHTML=modelOptions(window._genType,pv.value);
   return true}
 function go(v){view=v;render()}
-async function logout(){token='';authKind='';cache.me=null;
+async function logout(){token='';authKind='';cache.me=null;swrClear();
   localStorage.removeItem('nexora_token');
   try{if(sb)await sb.auth.signOut()}catch(e){}
   renderAuth()}
@@ -211,6 +233,7 @@ async function auth(kind){
     localStorage.setItem('nexora_token',token);toast('Welcome to Nexora');render()}
   catch(e){toast(e.message)}}
 async function boot(){
+  if(token)shell(skeleton()); // instant shell, no blank wait on cold start
   try{authCfg=await (await fetch('/api/v1/auth/config')).json()}catch(e){authCfg=null}
   if(authCfg&&authCfg.google_enabled&&window.supabase){
     sb=window.supabase.createClient(authCfg.supabase_url,authCfg.supabase_anon_key);
@@ -222,19 +245,38 @@ async function boot(){
       if(ev==='TOKEN_REFRESHED'&&session)token=session.access_token;
       if(ev==='SIGNED_OUT'&&authKind==='google'){token='';authKind='';cache.me=null;renderAuth()}});
   }
-  if(token){try{cache.me=await api('/api/v1/auth/me')}catch(e){}}
+  if(token){ // me + dashboard + providers in parallel (was sequential)
+    const [me]=await Promise.allSettled([api('/api/v1/auth/me'),
+      refreshDashboard().catch(()=>null),loadProviders().catch(()=>null)]);
+    if(me.status==='fulfilled'){cache.me=me.value;
+      const c=swrGet('dashboard');
+      if(c&&c.owner&&c.owner!==cache.me.email)swrClear()}}
   render()}
 async function render(){
   if(!token)return renderAuth();
   const seq=++navSeq;
-  shell('<p class="mut">Loading…</p>',seq);
+  shell(skeleton(),seq);
   try{await VIEWS[view](seq)}catch(e){if(seq===navSeq)shell(`<h1>Something went wrong</h1>
     <div class="empty">${esc(e.message)}</div>`,seq)}}
+let _provFetch=null,_dashFetch=null;
 async function loadProviders(force){
   if(!force&&cache.providers&&Date.now()-(cache.providersAt||0)<60000)return cache.providers;
-  cache.providers=(await api('/api/v1/providers')).providers;cache.providersAt=Date.now();
-  return cache.providers}
-function invalidateProviders(){cache.providersAt=0;cache.dashboardAt=0}
+  if(!force&&!cache.providers){const c=swrGet('providers');
+    if(c&&(!c.owner||c.owner===tokenEmail())){cache.providers=c.data;cache.providersAt=c.at;
+      loadProviders(true).catch(()=>{});return cache.providers}} // stale now, refresh behind
+  if(_provFetch)return _provFetch;
+  _provFetch=(async()=>{cache.providers=(await api('/api/v1/providers')).providers;
+    cache.providersAt=Date.now();swrSet('providers',cache.providers);return cache.providers})();
+  try{return await _provFetch}finally{_provFetch=null}}
+async function refreshDashboard(){
+  if(_dashFetch)return _dashFetch;
+  _dashFetch=(async()=>{cache.dashboard=await api('/api/v1/dashboard');
+    cache.dashboardAt=Date.now();cache.me=cache.dashboard.user;
+    swrSet('dashboard',cache.dashboard,cache.dashboard.user.email);return cache.dashboard})();
+  try{return await _dashFetch}finally{_dashFetch=null}}
+function invalidateProviders(){cache.providersAt=0;cache.dashboardAt=0;
+  try{localStorage.removeItem('nexora_swr_providers');
+  localStorage.removeItem('nexora_swr_dashboard')}catch(e){}}
 function genCard(g){
   let media='';
   if(g.status==='COMPLETED'&&g.output_url){
@@ -346,12 +388,7 @@ async function submitGen(type){
       toast('Provider returned an error — see card for the real reason.')}
   catch(e){$('#genmsg').textContent=e.message;toast(e.message,12000)}cache.dashboardAt=0;
   btn.disabled=false}
-const VIEWS={
-async overview(seq){
-  if(!cache.dashboard||Date.now()-(cache.dashboardAt||0)>=30000){
-    cache.dashboard=await api('/api/v1/dashboard');cache.dashboardAt=Date.now()}
-  const d=cache.dashboard;cache.me=d.user;await loadProviders();
-  shell(`<div class="hero"><h1>Welcome back${d.user.username?', <span class="grad">'+esc(d.user.username)+'</span>':''}</h1>
+function OVERVIEW_HTML(d){return `<div class="hero"><h1>Welcome back${d.user.username?', <span class="grad">'+esc(d.user.username)+'</span>':''}</h1>
   <p class="sub">Connected providers: ${d.connected_providers.length?esc(d.connected_providers.join(', ')):'none yet — add a free LLM key (Groq / OpenRouter / Gemini) in Providers to start.'}</p></div>
   <div class="grid">
    <div class="card"><div class="stat">${d.projects}</div><div class="mut">Projects</div></div>
@@ -367,7 +404,22 @@ async overview(seq){
    <button class="btn2" onclick="go('providers')">Connect provider keys</button></div></div>
   <h2>Recent generations</h2>
   ${d.recent_generations.length?`<div class="grid">${d.recent_generations.map(genCard).join('')}</div>`
-    :'<div class="empty">No generations yet. Your real provider outputs will appear here.</div>'}`,seq)},
+    :'<div class="empty">No generations yet. Your real provider outputs will appear here.</div>'}`}
+const VIEWS={
+async overview(seq){
+  const paint=d=>{cache.me=d.user;shell(OVERVIEW_HTML(d),seq)};
+  // instant paint from SWR cache (if any), fresh data swaps in behind it
+  if(!cache.dashboard){const c=swrGet('dashboard');
+    // only paint cached dashboard if it belongs to the signed-in user
+    if(c&&c.owner&&c.owner===tokenEmail()){cache.dashboard=c.data;cache.dashboardAt=c.at}}
+  if(cache.dashboard)paint(cache.dashboard);
+  const fresh=Date.now()-(cache.dashboardAt||0)<30000&&cache.dashboard;
+  let d;
+  try{[d]=await Promise.all([fresh?Promise.resolve(cache.dashboard):refreshDashboard(),
+    loadProviders().catch(()=>null)])} // dashboard + providers in parallel
+  catch(e){if(cache.dashboard){toast('Showing last saved overview — refresh failed: '+e.message);
+    return}throw e}
+  if(seq===navSeq&&view==='overview')paint(d)},
 async create(seq){await loadProviders();shell(`<h1>Create Video</h1>
   <p class="sub">Text-to-video / image-to-video via fal.ai, Replicate, Runway, Luma, MiniMax or xAI — with your own keys.</p>${genForm('video')}`,seq)},
 async image(seq){await loadProviders();shell(`<h1>Image Studio</h1>
@@ -499,7 +551,7 @@ async usage(seq){
     ${esc(x.provider_id)} · ${esc(x.model_id||'')} · ${badge(x.status)}</p>`).join('')
     :'<p class="mut">No usage recorded yet.</p>'}</div>`,seq)},
 async settings(seq){
-  const me=await api('/api/v1/auth/me');const h=await api('/api/v1/health');
+  const [me,h]=await Promise.all([api('/api/v1/auth/me'),api('/api/v1/health')]);
   let admin='';
   if(me.role==='admin'){const a=await api('/api/v1/admin/overview');
     admin=`<h2>Admin</h2><div class="grid">
