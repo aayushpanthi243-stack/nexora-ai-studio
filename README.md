@@ -6,7 +6,7 @@ free-first routing, async generation queue, projects/storyboard, FFmpeg editor
 merge, YouTube trending explorer, usage tracking and admin.
 
 ## Honest status (v1, 2026-12-26)
-- **Implemented + tested locally:** auth, encrypted BYOK storage, provider registry
+- **Implemented + tested locally:** auth (email/password + Supabase Google), encrypted BYOK storage, provider registry
   (27 providers), orchestration/routing, generation queue worker, projects/scenes,
   uploads/media, FFmpeg merge, usage, admin, full studio UI (all 15 modules).
 - **Implemented adapters (need YOUR key to verify live):** OpenRouter, Groq, Gemini,
@@ -38,8 +38,22 @@ keys for video (paid credits, allow-paid toggle required).
 .venv/bin/python -m pytest backend/tests -q
 ```
 
+## Database + Google login (Supabase)
+- Set `DATABASE_URL` (Supabase Postgres pooler URI) and all app data —
+  users, encrypted provider keys, projects, generations, media metadata,
+  usage — lives in Supabase Postgres. Tables auto-create on boot
+  (`backend/app/database/postgres_schema.sql` mirrors the schema).
+  Unset = local SQLite (zero-setup dev/tests). `/api/v1/health` reports
+  `db: supabase-postgres|sqlite` honestly.
+- Set `SUPABASE_URL` + `SUPABASE_ANON_KEY` (publishable) and enable the
+  Google provider in Supabase Auth (needs a Google Cloud OAuth client;
+  add your site origin + `https://<project-ref>.supabase.co/auth/v1/callback`
+  as authorized redirect). The login screen then shows **Continue with
+  Google**; the backend verifies Supabase tokens at `/auth/v1/user` and
+  upserts the local user (admin if email == `ADMIN_EMAIL`).
+  Email/password login keeps working as fallback.
+  `SUPABASE_SERVICE_ROLE_KEY` is server-only and never sent to the browser.
+
 ## Stack note
-v1 ships FastAPI + SQLite (zero-setup local) serving the studio UI, with a
-Postgres schema (`backend/app/database/postgres_schema.sql`) and a Next.js
-scaffold (`frontend-next/`) for the production migration in docs/DEPLOYMENT.md.
-SQLite is a local-dev choice, not a production claim.
+FastAPI serving the studio UI; Next.js scaffold (`frontend-next/`) remains
+for a future migration. SQLite is a local-dev choice, not a production claim.
