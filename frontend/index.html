@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NEXORA AI STUDIO</title>
+<style>
+:root{--bg:#09090F;--bg2:#11111B;--card:#171725;--line:#26263a;--txt:#f4f4fb;--mut:#9a9ab5;
+--acc:#8b5cf6;--acc2:#38bdf8;--pink:#f472b6;--ok:#34d399;--warn:#fbbf24;--bad:#f87171}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--txt);
+font-family:Inter,system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+a{color:var(--acc2)}button{cursor:pointer}
+.layout{display:flex;min-height:100vh}
+.side{width:232px;flex:0 0 232px;background:var(--bg2);border-right:1px solid var(--line);
+padding:18px 12px;position:sticky;top:0;height:100vh;overflow:auto}
+.logo{font-weight:900;letter-spacing:.14em;font-size:19px;padding:4px 10px}
+.logo span{background:linear-gradient(90deg,var(--acc),var(--acc2),var(--pink));
+-webkit-background-clip:text;background-clip:text;color:transparent}
+.tag{color:var(--mut);font-size:11px;padding:0 10px 14px}
+.nav button{display:block;width:100%;text-align:left;background:none;border:0;color:var(--mut);
+padding:9px 12px;border-radius:10px;font-size:14px;margin:2px 0}
+.nav button:hover{background:#1c1c2e;color:var(--txt)}
+.nav button.on{background:linear-gradient(90deg,rgba(139,92,246,.25),rgba(56,189,248,.15));color:#fff}
+.main{flex:1;padding:26px;max-width:1240px;margin:0 auto;width:100%}
+h1{font-size:26px;margin:0 0 4px}h2{font-size:18px;margin:22px 0 10px}h3{margin:0 0 6px;font-size:15px}
+.sub{color:var(--mut);margin:0 0 18px;font-size:14px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px}
+.stat{font-size:30px;font-weight:800}.mut{color:var(--mut);font-size:13px}
+.badge{display:inline-block;padding:2px 9px;border-radius:99px;font-size:11px;font-weight:700;
+background:#23233a;color:var(--mut);margin:2px 2px 2px 0}
+.b-ok{background:rgba(52,211,153,.15);color:var(--ok)}.b-warn{background:rgba(251,191,36,.15);color:var(--warn)}
+.b-bad{background:rgba(248,113,113,.15);color:var(--bad)}.b-acc{background:rgba(139,92,246,.2);color:#c4b5fd}
+input,select,textarea{width:100%;background:#10101c;border:1px solid var(--line);color:var(--txt);
+border-radius:10px;padding:10px 12px;margin:4px 0 12px;font:inherit;font-size:14px}
+textarea{min-height:96px;resize:vertical}label{font-size:12px;color:var(--mut);font-weight:600}
+.row{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}
+.btn{background:linear-gradient(90deg,var(--acc),#6d28d9);color:#fff;border:0;border-radius:11px;
+padding:11px 18px;font-weight:700;font-size:14px}
+.btn:hover{filter:brightness(1.15)}.btn:disabled{opacity:.5;cursor:wait}
+.btn2{background:#23233a;color:var(--txt);border:1px solid var(--line);border-radius:11px;
+padding:9px 14px;font-weight:600;font-size:13px}
+.btn2:hover{background:#2b2b47}.danger{color:var(--bad)}
+video,img.out{width:100%;border-radius:12px;background:#000;max-height:420px;object-fit:contain}
+audio{width:100%}
+.toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#1e1e33;
+border:1px solid var(--line);padding:12px 18px;border-radius:12px;z-index:50;max-width:92vw;
+box-shadow:0 10px 40px rgba(0,0,0,.5);font-size:14px}
+.auth{max-width:420px;margin:9vh auto;padding:8px}
+.empty{border:1px dashed var(--line);border-radius:16px;padding:26px;text-align:center;color:var(--mut)}
+.check{display:flex;gap:8px;align-items:center;font-size:13px;color:var(--mut);margin:6px 0 14px}
+.check input{width:auto;margin:0}
+pre{white-space:pre-wrap;background:#10101c;border:1px solid var(--line);border-radius:12px;padding:14px;font-size:13px}
+@media(max-width:820px){.side{display:none}.main{padding:16px}
+.mobnav{display:flex!important}}
+.mobnav{display:none;gap:6px;overflow:auto;padding:10px;background:var(--bg2);
+border-bottom:1px solid var(--line);position:sticky;top:0;z-index:10}
+.mobnav button{white-space:nowrap;background:#23233a;color:var(--txt);border:0;border-radius:99px;padding:7px 13px}
+</style></head><body>
+<div id="app"></div>
+<script>
+const $=s=>document.querySelector(s);
+let token=localStorage.getItem('nexora_token')||'';
+let view='overview', cache={};
+const NAV=[['overview','Overview'],['create','Create Video'],['image','Image Studio'],
+['anime','Anime Studio'],['cinematic','Cinematic Studio'],['storyboard','Storyboard'],
+['voice','Voice Studio'],['editor','Video Editor'],['trending','Trending'],
+['models','Model Explorer'],['projects','Projects'],['history','History'],
+['providers','Providers'],['usage','Usage'],['settings','Settings']];
+function toast(m){const t=document.createElement('div');t.className='toast';t.textContent=m;
+document.body.appendChild(t);setTimeout(()=>t.remove(),5200)}
+async function api(path,opts={}){
+  const r=await fetch(path,{...opts,headers:{'Content-Type':'application/json',
+    ...(token?{Authorization:'Bearer '+token}:{}),...(opts.headers||{})}});
+  const d=await r.json().catch(()=>({}));
+  if(r.status===401&&token){token='';localStorage.removeItem('nexora_token');renderAuth()}
+  if(!r.ok)throw new Error(d.detail||('HTTP '+r.status));
+  return d}
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function badge(st){const c=/COMPLETED|CONNECTED|CONFIGURED/.test(st)?'b-ok':
+  /PROCESSING|SUBMITTED|QUEUED|UNVERIFIED/.test(st)?'b-warn':
+  /FAILED|ERROR|NOT_/.test(st)?'b-bad':'';
+  return `<span class="badge ${c}">${esc(st)}</span>`}
+function shell(html){
+  $('#app').innerHTML=`<div class="mobnav">${NAV.map(([v,l])=>
+    `<button onclick="go('${v}')">${l}</button>`).join('')}</div>
+  <div class="layout"><aside class="side"><div class="logo">NEX<span>ORA</span></div>
+  <div class="tag">AI STUDIO · one platform, many providers</div>
+  <nav class="nav">${NAV.map(([v,l])=>`<button class="${view===v?'on':''}"
+    onclick="go('${v}')">${l}</button>`).join('')}</nav>
+  <div style="margin-top:18px;padding:0 10px"><button class="btn2" onclick="logout()">Log out</button></div>
+  </aside><main class="main">${html}</main></div>`;
+  const pv=document.getElementById('provider'),md=document.getElementById('model');
+  if(pv&&md&&window._genType)md.innerHTML=modelOptions(window._genType,pv.value)}
+function go(v){view=v;render()}
+function logout(){token='';localStorage.removeItem('nexora_token');renderAuth()}
+function renderAuth(){
+  $('#app').innerHTML=`<div class="auth"><div class="logo" style="font-size:30px">NEX<span>ORA</span> AI STUDIO</div>
+  <p class="sub">One platform. Multiple AI providers. One unified creative workflow.<br>
+  Bring your own API keys — stored encrypted, never shown again.</p>
+  <div class="card"><label>Email</label><input id="email" type="email" autocomplete="email">
+  <label>Password (8+ chars)</label><input id="pw" type="password" autocomplete="current-password">
+  <div class="row"><button class="btn" onclick="auth('login')">Log in</button>
+  <button class="btn2" onclick="auth('register')">Create account</button></div>
+  <p class="mut">Free-first routing uses documented free tiers only. No provider currently
+  documents free API video generation — video uses your own provider credits, only when you allow it.</p>
+  </div></div>`}
+async function auth(kind){
+  try{const d=await api('/api/v1/auth/'+kind,{method:'POST',
+    body:JSON.stringify({email:$('#email').value,password:$('#pw').value})});
+    token=d.token;localStorage.setItem('nexora_token',token);toast('Welcome to Nexora');render()}
+  catch(e){toast(e.message)}}
+async function render(){
+  if(!token)return renderAuth();
+  shell('<p class="mut">Loading…</p>');
+  try{await VIEWS[view]()}catch(e){shell(`<h1>Something went wrong</h1>
+    <div class="empty">${esc(e.message)}</div>`)}}
+async function loadProviders(){cache.providers=(await api('/api/v1/providers')).providers;
+  return cache.providers}
+function genCard(g){
+  let media='';
+  if(g.status==='COMPLETED'&&g.output_url){
+    const u=g.output_url+'?t='+g.id;
+    media=g.generation_type==='video'?`<video controls src="${u}" data-auth-src="${g.output_url}"></video>`
+      :g.generation_type==='audio'?`<audio controls data-auth-src="${g.output_url}"></audio>`
+      :`<img class="out" data-auth-src="${g.output_url}">`}
+  return `<div class="card"><h3>${esc(g.generation_type)} · ${esc(g.provider_id||'')}</h3>
+  ${badge(g.status)}<span class="badge">${esc(g.model_id||'')}</span>
+  <p class="mut">${esc((g.prompt||'').slice(0,220))}</p>${media}
+  ${g.output_text?`<pre>${esc(g.output_text.slice(0,1500))}</pre>`:''}
+  ${g.error_message?`<p class="mut" style="color:var(--bad)">${esc(g.error_message)}</p>`:''}
+  <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">
+  ${g.output_url?`<button class="btn2" onclick="downloadMedia('${g.output_url}')">Download</button>`:''}
+  ${['PROCESSING','SUBMITTED','QUEUED'].includes(g.status)?
+    `<button class="btn2" onclick="cancelGen(${g.id})">Cancel</button>`:''}
+  ${g.status==='FAILED'?`<button class="btn2" onclick="retryGen(${g.id})">Retry</button>`:''}
+  </div></div>`}
+async function hydrateMedia(){
+  for(const el of document.querySelectorAll('[data-auth-src]')){
+    try{const r=await fetch(el.dataset.authSrc,{headers:{Authorization:'Bearer '+token}});
+      if(r.ok)el.src=URL.createObjectURL(await r.blob())}catch(e){}}}
+async function downloadMedia(url){
+  const r=await fetch(url,{headers:{Authorization:'Bearer '+token}});
+  const a=document.createElement('a');a.href=URL.createObjectURL(await r.blob());
+  a.download='nexora-output';a.click()}
+async function cancelGen(id){try{const d=await api(`/api/v1/generations/${id}/cancel`,{method:'POST'});
+  toast(d.detail);render()}catch(e){toast(e.message)}}
+async function retryGen(id){try{await api(`/api/v1/generations/${id}/retry`,{method:'POST'});
+  toast('Retry submitted');go('history')}catch(e){toast(e.message)}}
+function providerOptions(type){
+  return (cache.providers||[]).filter(p=>p.adapter!=='interface_only'&&
+    p.models.some(m=>m.model_type===type))
+    .map(p=>`<option value="${p.id}">${esc(p.name)} — ${p.status} · free tier: ${p.free_tier}</option>`).join('')}
+function modelOptions(type,pid){
+  const p=(cache.providers||[]).find(x=>x.id===pid);
+  if(!p)return '';
+  return p.models.filter(m=>m.model_type===type)
+    .map(m=>`<option value="${esc(m.model_id)}">${esc(m.display_name)} (${esc(m.model_id)})</option>`).join('')}
+function genForm(type,presetStyle=''){window._genType=type;
+  return `<div class="card">
+  <label>Prompt</label><textarea id="prompt" placeholder="Describe your ${type}…"></textarea>
+  <label>Negative prompt (optional)</label><input id="neg">
+  <div class="row">
+   <div><label>Routing mode</label><select id="routing">
+     <option value="auto_free">AUTO FREE (documented free tiers first)</option>
+     <option value="best_quality">Best quality</option><option value="fastest">Fastest</option>
+     <option value="lowest_cost">Lowest cost</option><option value="manual">Manual provider</option>
+     <option value="comparison">Multi-model comparison (up to 3)</option>
+     <option value="fallback">Fallback</option></select></div>
+   <div><label>Provider (manual / comparison hint)</label>
+     ${providerOptions(type)}</select></div>
+   <div><label>Model</label><select id="model"></select></div>
+  </div>
+  <div class="row">
+   <div><label>Aspect ratio</label><select id="ratio"><option>16:9</option><option>9:16</option>
+     <option>1:1</option><option>4:3</option><option>3:4</option></select></div>
+   ${type==='video'?`<div><label>Duration (sec)</label><input id="duration" type="number" value="5" min="2" max="15"></div>
+   <div><label>Camera movement</label><select id="camera"><option value="">Auto</option>
+     <option>slow dolly in</option><option>orbit</option><option>tracking shot</option>
+     <option>handheld</option><option>crane up</option><option>static</option></select></div>
+   <div><label>Motion intensity</label><select id="motion"><option value="">Auto</option>
+     <option>low</option><option>medium</option><option>high</option></select></div>`:''}
+   <div><label>Style preset</label><input id="style" value="${esc(presetStyle)}"></div>
+   <div><label>Seed (optional)</label><input id="seed" type="number"></div>
+  </div>
+  ${type!=='audio'?`<label>Reference image URL (image-to-${type}, optional)</label><input id="imgurl" placeholder="https://…">`:''}
+  ${type==='audio'?`<label>Voice ID (ElevenLabs, optional)</label><input id="voice" placeholder="default voice">`:''}
+  <label class="check"><input type="checkbox" id="paid"> Allow paid providers / my own credits
+    (required for most video APIs — nothing is charged silently)</label>
+  <div style="display:flex;gap:10px;flex-wrap:wrap">
+   <button class="btn" id="genbtn" onclick="submitGen('${type}')">Generate ${type}</button>
+   <button class="btn2" onclick="enhancePrompt()">✨ Enhance prompt with AI</button>
+  </div><p class="mut" id="genmsg"></p></div><div id="results" class="grid" style="margin-top:16px"></div>`}
+async function enhancePrompt(){
+  const idea=$('#prompt').value.trim();if(!idea)return toast('Write a short idea first');
+  toast('Enhancing with your configured LLM…');
+  try{const d=await api('/api/v1/prompts/enhance',{method:'POST',body:JSON.stringify(
+    {idea,style:$('#style')?.value||'',allow_paid:$('#paid').checked})});
+    $('#prompt').value=d.result;toast(`Enhanced via ${d.provider_id} · ${d.model_id}`)}
+  catch(e){toast(e.message)}}
+async function submitGen(type){
+  const btn=$('#genbtn');btn.disabled=true;$('#genmsg').textContent='Submitting to provider…';
+  const body={generation_type:type,prompt:$('#prompt').value,negative_prompt:$('#neg').value||null,
+    routing_mode:$('#routing').value,provider_id:$('#provider').value||null,
+    model_id:$('#model').value||null,aspect_ratio:$('#ratio').value,
+    style:$('#style').value||null,seed:$('#seed').value?+$('#seed').value:null,
+    allow_paid:$('#paid').checked};
+  if(type==='video'){body.duration=+$('#duration').value;body.camera=$('#camera').value||null;
+    body.motion_intensity=$('#motion').value||null}
+  if($('#imgurl'))body.image_url=$('#imgurl').value||null;
+  if($('#voice'))body.voice_id=$('#voice').value||null;
+  try{const d=await api('/api/v1/generations',{method:'POST',body:JSON.stringify(body)});
+    $('#results').innerHTML=d.generations.map(genCard).join('');hydrateMedia();
+    $('#genmsg').textContent=d.generations.some(g=>g.status==='PROCESSING')
+      ?'Job processing at provider — check History, it updates automatically.':'Done.';
+    if(d.generations.some(g=>g.status==='FAILED'))
+      toast('Provider returned an error — see card for the real reason.')}
+  catch(e){$('#genmsg').textContent=e.message;toast(e.message)}
+  btn.disabled=false}
+const VIEWS={
+async overview(){
+  const d=await api('/api/v1/dashboard');await loadProviders();
+  shell(`<h1>Welcome back${d.user.username?', '+esc(d.user.username):''}</h1>
+  <p class="sub">Connected providers: ${d.connected_providers.length?esc(d.connected_providers.join(', ')):'none yet — add a free LLM key (Groq / OpenRouter / Gemini) in Providers to start.'}</p>
+  <div class="grid">
+   <div class="card"><div class="stat">${d.projects}</div><div class="mut">Projects</div></div>
+   <div class="card"><div class="stat">${d.generations}</div><div class="mut">Generations</div></div>
+   <div class="card"><div class="stat">${d.processing}</div><div class="mut">Processing now</div></div>
+   <div class="card"><div class="stat">${d.catalog_models}</div><div class="mut">Catalog models</div></div>
+  </div>
+  <h2>Quick generate</h2><div class="card"><div class="row">
+   <button class="btn" onclick="go('create')">Create video</button>
+   <button class="btn2" onclick="go('anime')">Anime fight scene</button>
+   <button class="btn2" onclick="go('image')">Generate image</button>
+   <button class="btn2" onclick="go('storyboard')">Story → storyboard</button>
+   <button class="btn2" onclick="go('providers')">Connect provider keys</button></div></div>
+  <h2>Recent generations</h2>
+  ${d.recent_generations.length?`<div class="grid">${d.recent_generations.map(genCard).join('')}</div>`
+    :'<div class="empty">No generations yet. Your real provider outputs will appear here.</div>'}`)},
+async create(){await loadProviders();shell(`<h1>Create Video</h1>
+  <p class="sub">Text-to-video / image-to-video via fal.ai, Replicate, Runway, Luma, MiniMax or xAI — with your own keys.</p>${genForm('video')}`)},
+async image(){await loadProviders();shell(`<h1>Image Studio</h1>
+  <p class="sub">Text-to-image via fal.ai, Replicate, Gemini or xAI.</p>${genForm('image')}`)},
+async anime(){await loadProviders();shell(`<h1>Anime Studio</h1>
+  <p class="sub">Original-character anime scenes. Presets: fighting, shonen battle, sword fighting, transformation, dark fantasy.</p>
+  ${genForm('video','anime fighting, dynamic sakuga animation, dramatic speed lines')}`)},
+async cinematic(){await loadProviders();shell(`<h1>Cinematic Studio</h1>
+  <p class="sub">Hollywood cinematic, ultra-realistic, film noir, sci-fi, cyberpunk, documentary presets via the style field.</p>
+  ${genForm('video','Hollywood cinematic, anamorphic lens, dramatic lighting')}`)},
+async voice(){await loadProviders();shell(`<h1>Voice Studio</h1>
+  <p class="sub">Text-to-speech via ElevenLabs (free tier reported; verify on your account).</p>${genForm('audio')}`)},
+async storyboard(){
+  shell(`<h1>Story & Storyboard</h1><p class="sub">Uses your configured LLM (free tiers: Groq, OpenRouter :free, Gemini, NVIDIA NIM…).</p>
+  <div class="card"><label>Idea / story</label><textarea id="idea"></textarea>
+  <label>Style</label><input id="sstyle" placeholder="anime fighting / cinematic / horror…">
+  <label class="check"><input type="checkbox" id="spaid"> Allow paid LLM providers</label>
+  <div style="display:flex;gap:10px;flex-wrap:wrap">
+   <button class="btn" onclick="promptTool('story')">Write story + script</button>
+   <button class="btn2" onclick="promptTool('storyboard')">Make storyboard</button>
+   <button class="btn2" onclick="promptTool('enhance')">Enhance as video prompt</button></div>
+  <div id="sout" style="margin-top:14px"></div></div>`)},
+async editor(){
+  const d=await api('/api/v1/media');
+  const vids=d.media.filter(m=>m.media_type==='video');
+  shell(`<h1>Video Editor</h1><p class="sub">Select 2+ of your clips and merge them with FFmpeg (real re-encode). Upload clips below.</p>
+  <div class="card"><label>Upload media (mp4/webm/png/jpg/mp3/wav, max 100MB)</label>
+  <input type="file" id="upfile"><button class="btn2" onclick="uploadFile()">Upload</button></div>
+  <h2>Your videos</h2>
+  ${vids.length?`<div class="grid">${vids.map(m=>`<div class="card">
+    <label class="check"><input type="checkbox" class="mergepick" value="${m.id}"> include in merge</label>
+    <video controls data-auth-src="/api/v1/media/${m.id}/download"></video>
+    <p class="mut">${esc(m.file_name)} · ${(m.file_size/1048576).toFixed(1)} MB</p>
+    <button class="btn2" onclick="downloadMedia('/api/v1/media/${m.id}/download')">Download</button>
+    <button class="btn2 danger" onclick="deleteMedia(${m.id})">Delete</button></div>`).join('')}</div>
+  <div style="margin-top:16px"><button class="btn" onclick="mergeClips()">Merge selected clips (FFmpeg)</button></div>`
+  :'<div class="empty">No videos yet — generate one or upload a clip.</div>'}`);
+  hydrateMedia()},
+async trending(){
+  const cats=await api('/api/v1/trends/categories');
+  shell(`<h1>Trending Explorer</h1><p class="sub">Real YouTube most-popular chart via your YouTube Data API key (10,000 free units/day). No fabricated metrics.</p>
+  <div class="card"><div class="row">
+   <div><label>Region code</label><input id="region" value="NP"></div>
+   <div><label>Category</label><select id="cat"><option value="">All</option>
+   ${cats.categories.map(c=>`<option value="${c.id}">${c.name}</option>`).join('')}</select></div></div>
+   <button class="btn" onclick="loadTrends()">Load real trends</button>
+   <div id="tout" style="margin-top:14px"></div></div>`)},
+async models(){
+  const d=await api('/api/v1/models');
+  shell(`<h1>Model Explorer</h1><p class="sub">${d.models.length} catalog models. Any model id your account supports can also be typed manually in Manual mode.</p>
+  <div class="grid">${d.models.map(m=>`<div class="card"><h3>${esc(m.display_name)}</h3>
+   <span class="badge b-acc">${esc(m.provider_name)}</span><span class="badge">${esc(m.model_type)}</span>
+   <span class="badge ${m.configured?'b-ok':'b-bad'}">${m.configured?'CONFIGURED':'NOT CONFIGURED'}</span>
+   <span class="badge">free tier: ${esc(m.free_tier)}</span>
+   <p class="mut">${esc(m.model_id)}<br>${m.capabilities.map(esc).join(' · ')}</p></div>`).join('')}</div>`)},
+async projects(){
+  const d=await api('/api/v1/projects');
+  shell(`<h1>Projects</h1><p class="sub">Organize scenes, generations and exports.</p>
+  <div class="card"><div class="row"><div><label>Title</label><input id="ptitle"></div>
+  <div><label>Type</label><select id="ptype"><option>video</option><option>anime</option>
+  <option>cinematic</option><option>shorts</option><option>ad</option></select></div></div>
+  <label>Description</label><input id="pdesc">
+  <button class="btn" onclick="createProject()">Create project</button></div>
+  <h2>Your projects</h2>
+  ${d.projects.length?`<div class="grid">${d.projects.map(p=>`<div class="card">
+    <h3>${esc(p.title)}</h3><span class="badge">${esc(p.project_type)}</span>
+    <p class="mut">${esc(p.description||'')}</p>
+    <button class="btn2 danger" onclick="deleteProject(${p.id})">Delete</button></div>`).join('')}</div>`
+   :'<div class="empty">No projects yet.</div>'}`)},
+async history(){
+  const d=await api('/api/v1/generations?limit=60');
+  shell(`<h1>Generation History</h1><p class="sub">Real job states from providers. Processing jobs update via the queue worker.</p>
+  ${d.generations.length?`<div class="grid">${d.generations.map(genCard).join('')}</div>`
+   :'<div class="empty">Nothing generated yet.</div>'}`);
+  hydrateMedia();
+  if(d.generations.some(g=>g.status==='PROCESSING'))
+    setTimeout(()=>{if(view==='history')render()},8000)},
+async providers(){
+  const d=await api('/api/v1/providers');cache.providers=d.providers;
+  shell(`<h1>Providers & API Keys</h1><p class="sub">${esc(d.free_video_note)}</p>
+  <div class="grid">${d.providers.map(p=>`<div class="card">
+   <h3>${esc(p.name)}</h3>${badge(p.status)}<span class="badge">free tier: ${esc(p.free_tier)}</span>
+   ${p.types.map(t=>`<span class="badge">${esc(t)}</span>`).join('')}
+   <p class="mut">${p.models.length} catalog models · quota: ${esc(p.quota)}
+   ${p.last_status?`<br>Last test: ${esc(p.last_status)}`:''}
+   ${p.last_error?`<br><span style="color:var(--bad)">${esc(p.last_error.slice(0,180))}</span>`:''}
+   ${p.note?`<br>${esc(p.note)}`:''}<br><a href="${esc(p.docs)}" target="_blank" rel="noopener">Official docs</a></p>
+   ${p.adapter!=='interface_only'?`
+   <input type="password" id="key-${p.id}" placeholder="Paste your ${esc(p.name)} API key" autocomplete="off">
+   <div style="display:flex;gap:8px;flex-wrap:wrap">
+    <button class="btn2" onclick="connectProvider('${p.id}')">Save & test</button>
+    <button class="btn2" onclick="testProvider('${p.id}')">Test connection</button>
+    ${p.key_source==='user'?`<button class="btn2" onclick="toggleProvider('${p.id}')">${p.enabled?'Disable':'Enable'}</button>
+    <button class="btn2 danger" onclick="deleteProvider('${p.id}')">Remove key</button>`:''}
+   </div>`:'<p class="mut">Adapter interface only — see note. Not faked as working.</p>'}
+  </div>`).join('')}</div>`)},
+async usage(){
+  const [u,up,h]=await Promise.all([api('/api/v1/usage'),api('/api/v1/usage/providers'),
+    api('/api/v1/usage/history?limit=30')]);
+  shell(`<h1>Usage & Limits</h1><p class="sub">Remaining quota: ${esc(u.remaining_quota)}</p>
+  <div class="grid"><div class="card"><div class="stat">${u.total_requests}</div>
+  <div class="mut">Requests via Nexora</div></div>
+  ${up.providers.map(p=>`<div class="card"><h3>${esc(p.provider_id)}</h3>
+   <div class="stat">${p.requests}</div><div class="mut">requests</div></div>`).join('')}</div>
+  <h2>Recent usage</h2><div class="card">${h.history.length?
+    h.history.map(x=>`<p class="mut">${new Date(x.created_at*1000).toLocaleString()} ·
+    ${esc(x.provider_id)} · ${esc(x.model_id||'')} · ${badge(x.status)}</p>`).join('')
+    :'<p class="mut">No usage recorded yet.</p>'}</div>`)},
+async settings(){
+  const me=await api('/api/v1/auth/me');const h=await api('/api/v1/health');
+  let admin='';
+  if(me.role==='admin'){const a=await api('/api/v1/admin/overview');
+    admin=`<h2>Admin</h2><div class="grid">
+    <div class="card"><div class="stat">${a.users}</div><div class="mut">Users</div></div>
+    <div class="card"><div class="stat">${a.generations}</div><div class="mut">Generations</div></div>
+    <div class="card"><div class="stat">${a.failed}</div><div class="mut">Failed</div></div>
+    <div class="card"><div class="stat">${a.processing}</div><div class="mut">Processing</div></div></div>`}
+  shell(`<h1>Settings</h1><div class="card">
+  <p><b>${esc(me.email)}</b> · role: ${esc(me.role)}</p>
+  <p class="mut">Server secrets configured: ${h.secrets_configured?'yes':'NO — set JWT_SECRET + ENCRYPTION_SECRET'} ·
+  FFmpeg: ${h.ffmpeg?'available':'missing'} · API docs: <a href="/docs" target="_blank">/docs</a></p>
+  <p class="mut">Your provider keys are encrypted at rest (Fernet) and never returned by the API.
+  Delete any key anytime in Providers.</p>
+  <button class="btn2" onclick="logout()">Log out</button></div>${admin}`)},
+};
+async function promptTool(kind){
+  $('#sout').innerHTML='<p class="mut">Asking your LLM…</p>';
+  try{const d=await api('/api/v1/prompts/'+kind,{method:'POST',body:JSON.stringify(
+    {idea:$('#idea').value,style:$('#sstyle').value,allow_paid:$('#spaid').checked})});
+    $('#sout').innerHTML=`<p class="mut">via ${esc(d.provider_id)} · ${esc(d.model_id)}</p><pre>${esc(d.result)}</pre>`}
+  catch(e){$('#sout').innerHTML=`<p style="color:var(--bad)">${esc(e.message)}</p>`}}
+async function uploadFile(){
+  const f=$('#upfile').files[0];if(!f)return toast('Choose a file first');
+  const fd=new FormData();fd.append('file',f);
+  const r=await fetch('/api/v1/uploads',{method:'POST',
+    headers:{Authorization:'Bearer '+token},body:fd});
+  const d=await r.json();if(!r.ok)return toast(d.detail||'Upload failed');
+  toast('Uploaded');render()}
+async function deleteMedia(id){await api('/api/v1/media/'+id,{method:'DELETE'});render()}
+async function mergeClips(){
+  const ids=[...document.querySelectorAll('.mergepick:checked')].map(x=>+x.value);
+  if(ids.length<2)return toast('Select at least 2 clips');
+  toast('Merging with FFmpeg…');
+  try{await api('/api/v1/editor/merge',{method:'POST',body:JSON.stringify({media_ids:ids})});
+    toast('Merged export ready');render()}catch(e){toast(e.message)}}
+async function loadTrends(){
+  $('#tout').innerHTML='<p class="mut">Fetching from YouTube…</p>';
+  try{const d=await api(`/api/v1/trends?region=${encodeURIComponent($('#region').value||'US')}&category=${$('#cat').value}`);
+    if(!d.trends.length){$('#tout').innerHTML=`<div class="empty">${esc(d.detail||'No trends returned.')}</div>`;return}
+    $('#tout').innerHTML=`<p class="mut">Source: ${esc(d.source)} · ${new Date(d.fetched_at*1000).toLocaleString()}</p>
+    <div class="grid">${d.trends.map(t=>`<div class="card">
+      ${t.thumbnail?`<img class="out" src="${esc(t.thumbnail)}">`:''}
+      <h3>${esc(t.topic)}</h3><p class="mut">${esc(t.channel)} · views ${esc(t.views||'?')} · likes ${esc(t.likes||'?')}</p>
+      <button class="btn2" onclick="trendIdea(this.dataset.t)" data-t="${esc(t.topic)}">Make original concept</button>
+      <a class="btn2" style="text-decoration:none" href="${esc(t.source_url)}" target="_blank" rel="noopener">Watch</a>
+    </div>`).join('')}</div><div id="ideaout"></div>`}
+  catch(e){$('#tout').innerHTML=`<p style="color:var(--bad)">${esc(e.message)}</p>`}}
+async function trendIdea(topic){
+  $('#ideaout').innerHTML='<p class="mut">Generating original concepts…</p>';
+  try{const d=await api('/api/v1/trends/analyze',{method:'POST',
+    body:JSON.stringify({topic,allow_paid:false})});
+    $('#ideaout').innerHTML=`<pre>${esc(d.result)}</pre>`}
+  catch(e){$('#ideaout').innerHTML=`<p style="color:var(--bad)">${esc(e.message)}</p>`}}
+async function createProject(){
+  try{await api('/api/v1/projects',{method:'POST',body:JSON.stringify(
+    {title:$('#ptitle').value,description:$('#pdesc').value,project_type:$('#ptype').value})});
+    render()}catch(e){toast(e.message)}}
+async function deleteProject(id){await api('/api/v1/projects/'+id,{method:'DELETE'});render()}
+async function connectProvider(id){
+  const key=$('#key-'+id).value.trim();if(!key)return toast('Paste the API key first');
+  toast('Saving encrypted + testing against provider…');
+  try{const d=await api('/api/v1/providers/connect',{method:'POST',
+    body:JSON.stringify({provider_id:id,api_key:key})});
+    toast(d.test.status+': '+d.test.detail);render()}catch(e){toast(e.message)}}
+async function testProvider(id){
+  try{const d=await api(`/api/v1/providers/${id}/test`,{method:'POST'});
+    toast(d.test.status+': '+d.test.detail);render()}catch(e){toast(e.message)}}
+async function toggleProvider(id){await api(`/api/v1/providers/${id}/toggle`,{method:'POST'});render()}
+async function deleteProvider(id){await api('/api/v1/providers/'+id,{method:'DELETE'});
+  toast('Key removed');render()}
+render();
+</script></body></html>
